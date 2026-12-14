@@ -1,0 +1,156 @@
+"use server";
+import { ObjectId } from "mongodb";
+import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
+import { hashPassword, requireRole } from "@/lib/auth";
+import { logActivity, numbers, oid, recordings, users } from "@/lib/db";
+import { env, telnyx } from "@/lib/telnyx";
+import { saveRecordingAudio } from "@/lib/recordings";
+
+function done(path: string, ok: string): never {
+  revalidatePath(path);
+  redirect(`${path}?ok=${encodeURIComponent(ok)}`);
+}
+const fail = (path: string, msg: string): never => redirect(`${path}?error=${encodeURIComponent(msg)}`);
+
+export async function createAgent(form: FormData) {
+  const admin = await requireRole("admin");
+  const name = String(form.get("name") ?? "").trim();
+  const email = String(form.get("email") ?? "").trim().toLowerCase();
+  const password = String(form.get("password") ?? "");
+  const path = "/admin/agents";
+  if (!name || !email.includes("@") || password.length < 8) fail(path, "Enter a name, a valid email and a password of 8+ characters");
+  if (await users().findOne({ email })) fail(path, "This email is already in use");
+
+  let cred: any;
+  try {
+    cred = (await telnyx("/telephony_credentials", "POST", {
+      connection_id: env("TELNYX_CREDENTIAL_CONNECTION_ID"), name: `agent-${email}`,
+    })).data;
+  } catch (e: any) { fail(path, e.message); }
+
+  await users().insertOne({
+    _id: new ObjectId(), name, email, passwordHash: hashPassword(password), role: "agent", active: true,
+    sessionVersion: 1, presence: "offline", telnyxCredentialId: cred.id, sipUsername: cred.sip_username, createdAt: new Date(),
+  });
+  await logActivity(admin.id, "agent_created", email);
+  done(path, "Agent created. Now assign a number on the Numbers page.");
+}
+
+export async function toggleAgent(form: FormData) {
+  const admin = await requireRole("admin");
+  const path = "/admin/agents";
+  const _id = oid(form.get("id"));
+  const agent = (_id && (await users().findOne({ _id, role: "agent" }))) || fail(path, "Agent not found");
+  try {
+    if (agent.active) {
+      // deleting the credential stops the browser from registering with Telnyx again
+      if (agent.telnyxCredentialId) {
+        await telnyx(`/telephony_credentials/${agent.telnyxCredentialId}`, "DELETE").catch((e) => {
+          if (!String(e.message).startsWith("Telnyx 404")) throw e;
+        });
+      }
+      await users().updateOne({ _id: agent._id }, {
+        $set: { active: false, presence: "offline", telnyxCredentialId: null, sipUsername: null }, $inc: { sessionVersion: 1 },
+      });
+      await numbers().updateMany({ agentId: agent._id }, { $set: { agentId: null } });
+    } else {
+      const cred = (await telnyx("/telephony_credentials", "POST", {
+        connection_id: env("TELNYX_CREDENTIAL_CONNECTION_ID"), name: `agent-${agent.email}`,
+      })).data;
+      await users().updateOne({ _id: agent._id }, { $set: { active: true, telnyxCredentialId: cred.id, sipUsername: cred.sip_username } });
+    }
+  } catch (e: any) { fail(path, e.message); }
+  await logActivity(admin.id, agent.active ? "agent_disabled" : "agent_enabled", agent.email);
+  done(path, "Updated");
+}
+
+export async function resetPassword(form: FormData) {
+  const admin = await requireRole("admin");
+  const password = String(form.get("password") ?? "");
+  if (password.length < 8) fail("/admin/agents", "Password must be at least 8 characters");
+  const _id = oid(form.get("id"));
+  const a = _id && (await users().findOneAndUpdate(
+    { _id, role: "agent" }, { $set: { passwordHash: hashPassword(password) }, $inc: { sessionVersion: 1 } },
+  ));
+  if (a) await logActivity(admin.id, "password_reset", a.email);
+  done("/admin/agents", "Password changed");
+}
+
+/** Copy every purchased number in the Telnyx account into the database */
+export async function syncNumbers() {
+  const admin = await requireRole("admin");
+  const path = "/admin/numbers";
+  const all: any[] = [];
+  try {
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const r = await telnyx(`/phone_numbers?page[number]=${page}&page[size]=250`);
+      all.push(...r.data);
+      pages = r.meta?.total_pages ?? 1;
+    }
+  } catch (e: any) { fail(path, e.message); }
+  for (const n of all) {
+    await numbers().updateOne(
+      { number: n.phone_number },
+      { $set: { telnyxId: String(n.id), status: n.status }, $setOnInsert: { agentId: null } },
+      { upsert: true },
+    );
+  }
+  // numbers that were removed from Telnyx
+  await numbers().deleteMany({ number: { $nin: all.map((n) => n.phone_number) } });
+  await logActivity(admin.id, "numbers_synced", `${all.length} numbers`);
+  done(path, `${all.length} numbers synced`);
+}
+
+export async function assignNumber(form: FormData) {
+  const admin = await requireRole("admin");
+  const path = "/admin/numbers";
+  const numberId = oid(form.get("id"));
+  const num = (numberId && (await numbers().findOne({ _id: numberId }))) || fail(path, "Number not found");
+  const chosen = String(form.get("agent") ?? "");
+  const agentId = oid(chosen);
+  const agent = agentId ? await users().findOne({ _id: agentId, role: "agent", active: true }) : null;
+  if (chosen && !agent) fail(path, "Agent not found");
+
+  let warning = "";
+  if (agent) {
+    try {
+      // route incoming calls to our webhook
+      await telnyx(`/phone_numbers/${num.telnyxId}`, "PATCH", { connection_id: env("TELNYX_VOICE_APP_ID") });
+    } catch (e: any) { fail(path, e.message); }
+    try {
+      await telnyx(`/messaging_phone_numbers/${encodeURIComponent(num.number)}`, "PATCH", { messaging_profile_id: env("TELNYX_MESSAGING_PROFILE_ID") });
+    } catch (e: any) { warning = ` But messaging setup failed: ${e.message}`; }
+  }
+  await numbers().updateOne({ _id: num._id }, { $set: { agentId: agent?._id ?? null } });
+  await logActivity(admin.id, agent ? "number_assigned" : "number_unassigned", `${num.number}${agent ? ` → ${agent.email}` : ""}`);
+  done(path, (agent ? "Number assigned." : "Number unassigned.") + warning);
+}
+
+export async function retryRecording(form: FormData) {
+  await requireRole("admin");
+  const _id = oid(form.get("id"));
+  if (_id && (await recordings().findOne({ _id }))) await saveRecordingAudio(_id, true);
+  revalidatePath("/admin/recordings");
+}
+
+/** Ring-all: send every number's calls and messages to this dialer, whether or not an agent is assigned to it */
+export async function connectAllNumbers() {
+  const admin = await requireRole("admin");
+  const path = "/admin/numbers";
+  const list = await numbers().find().toArray();
+  let ok = 0;
+  const problems: string[] = [];
+  for (const n of list) {
+    try {
+      await telnyx(`/phone_numbers/${n.telnyxId}`, "PATCH", { connection_id: env("TELNYX_VOICE_APP_ID") });
+      ok++;
+    } catch (e: any) { problems.push(`${n.number}: ${e.message}`); continue; }
+    try {
+      await telnyx(`/messaging_phone_numbers/${encodeURIComponent(n.number)}`, "PATCH", { messaging_profile_id: env("TELNYX_MESSAGING_PROFILE_ID") });
+    } catch (e: any) { problems.push(`${n.number} (messaging): ${e.message}`); }
+  }
+  await logActivity(admin.id, "numbers_connected", `${ok}/${list.length}`);
+  if (problems.length) fail(path, `${ok} of ${list.length} numbers connected. Problems: ${problems.slice(0, 3).join(" | ")}`);
+  done(path, `All ${ok} numbers now ring the dialer`);
+}
