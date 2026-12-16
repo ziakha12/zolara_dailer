@@ -15,7 +15,9 @@ export type CallDoc = {
   _id: string; agentId: ObjectId | null; direction: "inbound" | "outbound"; fromNumber: string; toNumber: string;
   agentLegId: string | null; peerLegId: string | null; inboundLegId?: string; sipLegId?: string;
   /** inbound ring-all: everyone who was rung, and who picked up first */
-  ring?: RingEntry[]; ringedAgentIds?: ObjectId[]; callSessionId: string | null;
+  ring?: RingEntry[]; ringedAgentIds?: ObjectId[];
+  /** queue: set while every agent was busy and the caller is waiting on hold */
+  queuedAt?: Date | null; callerAnswered?: boolean; retryAt?: Date | null; callSessionId: string | null;
   status: string; hangupCause: string | null; startedAt: Date; answeredAt: Date | null; endedAt: Date | null; durationSeconds: number;
 };
 export type RecordingDoc = {

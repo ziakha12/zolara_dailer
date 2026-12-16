@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ObjectId } from "mongodb";
 import { calls, messages, numbers, recordings, users, type CallDoc, type RingEntry } from "./db";
 import { isOnline } from "./presence";
+import { busyMap, reservedAgentIds } from "./team";
 import { notifyAgent } from "./push";
 import { callAction, env, hangup, telnyx } from "./telnyx";
 import { saveRecordingAudio } from "./recordings";
@@ -96,27 +97,21 @@ async function outboundParked(p: any) {
 const setLeg = (callId: string, field: "agentLegId" | "peerLegId", legId: string) =>
   calls().findOneAndUpdate({ _id: callId }, [{ $set: { [field]: { $ifNull: [`$${field}`, { $literal: legId }] } } }], { returnDocument: "after" });
 
-/** Agents who are on a call right now (answered inbound, or an outbound call that is still going) */
-async function busyAgentIds() {
-  const ids = await calls().distinct("agentId", {
-    agentId: { $ne: null }, endedAt: null, status: { $in: ["answered", "dialing", "initiating"] },
-    startedAt: { $gt: new Date(Date.now() - 3 * 3600_000) }, // ignore calls whose hangup event was lost
-  });
-  return new Set(ids.map(String));
-}
-
 /** Ring-all: every online agent who is not already on a call gets the call. The first one to accept takes it. */
 async function inboundNew(p: any) {
   const number = await numbers().findOne({ number: String(p.to) });
   if (!number) return; // not one of our numbers
-  const busy = await busyAgentIds();
-  const agents = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray())
-    .filter((a) => isOnline(a) && !busy.has(String(a._id)));
+  const [busy, reserved] = await Promise.all([busyMap(), reservedAgentIds()]);
+  const online = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray()).filter(isOnline);
+  const agents = online.filter((a) => !busy.has(String(a._id)) && !reserved.has(String(a._id)));
+  // everybody is online but busy: the caller waits in the queue instead of being turned away
+  const queue = !agents.length && online.length > 0;
   const ring: RingEntry[] = agents.map((a) => ({ agentId: a._id, sipUsername: a.sipUsername!, legId: null, sipLegId: null, state: "ringing" }));
   const fresh: Omit<CallDoc, "inboundLegId"> = {
     _id: randomUUID(), agentId: null, direction: "inbound", fromNumber: String(p.from), toNumber: String(p.to),
-    agentLegId: null, peerLegId: p.call_control_id, callSessionId: p.call_session_id ?? null, status: "ringing",
-    ring, ringedAgentIds: agents.map((a) => a._id),
+    agentLegId: null, peerLegId: p.call_control_id, callSessionId: p.call_session_id ?? null, status: queue ? "queued" : "ringing",
+    ring, ringedAgentIds: (queue ? online : agents).map((a) => a._id),
+    ...(queue ? { queuedAt: new Date(), callerAnswered: false, retryAt: null } : {}),
     hangupCause: null, startedAt: new Date(), answeredAt: null, endedAt: null, durationSeconds: 0,
   };
   // inboundLegId is unique: a redelivered webhook does not create a second call
@@ -124,13 +119,81 @@ async function inboundNew(p: any) {
     { inboundLegId: String(p.call_control_id) }, { $setOnInsert: fresh }, { upsert: true, returnDocument: "after" },
   ))!;
   if (call.endedAt) return;
+  if (call.queuedAt) return holdCaller(call);
   if (!call.ring?.length) {
     await endMissed(call._id, "no_agent_available", true);
     return;
   }
   // alert the agents' devices too, in case the dialer tab is in the background or closed
-  for (const e of call.ring) void notifyAgent(e.agentId, { title: "Incoming call", body: String(p.from), tag: "call", requireInteraction: true }, 30);
+  for (const e of call.ring) void notifyAgent(e.agentId, { title: "Incoming call", body: String(p.from), tag: "call", requireInteraction: true, kind: "incoming" }, 30);
   await Promise.all(call.ring.map((e) => ringAgent(call, e)));
+}
+
+const HOLD_MESSAGE = "All of our agents are busy right now. Please stay on the line. The next available agent will answer your call.";
+
+/** Queue: answer the caller so they are not cut off, then tell them to wait. Hold music follows when the message ends. */
+async function holdCaller(call: CallDoc) {
+  await callAction(call.peerLegId!, "answer", { client_state: encodeState({ callId: call._id, leg: "peer" }), command_id: `answer-${call._id}` });
+  await calls().updateOne({ _id: call._id }, { $set: { callerAnswered: true } });
+}
+
+const speakToCaller = (call: CallDoc) =>
+  callAction(call.peerLegId!, "speak", {
+    payload: HOLD_MESSAGE, voice: "female", language: "en-US",
+    client_state: encodeState({ callId: call._id, leg: "peer" }), command_id: `speak-${call._id}`,
+  });
+
+const playHoldMusic = (call: CallDoc) =>
+  callAction(call.peerLegId!, "playback_start", {
+    audio_url: `${env("APP_URL")}/hold.mp3`, loop: "infinity", overlay: false,
+    client_state: encodeState({ callId: call._id, leg: "peer" }), command_id: `hold-${call._id}`,
+  });
+
+/** A waiting caller gave up or waited too long */
+async function endQueued(callId: string, cause: string) {
+  const done = await calls().findOneAndUpdate(
+    { _id: callId, endedAt: null, agentId: null },
+    { $set: { status: "missed", hangupCause: cause, endedAt: new Date() } },
+    { returnDocument: "after" },
+  );
+  if (!done) return;
+  await Promise.all((done.ringedAgentIds ?? []).map((id) => notifyAgent(id, { title: "Missed call", body: done.fromNumber, tag: "call" }, 86400)));
+  await hangupRing(done);
+  if (done.peerLegId) await hangup(done.peerLegId);
+}
+
+/**
+ * Hand waiting callers to agents who are free. Runs every few seconds, when a call ends and when an agent comes online.
+ * The oldest caller is served first; a caller is rung on every free agent, like a normal incoming call.
+ */
+export async function tickQueue() {
+  const waiting = await calls().find({ queuedAt: { $ne: null }, endedAt: null, agentId: null }).sort({ queuedAt: 1 }).toArray();
+  if (!waiting.length) return;
+  const maxWait = Number(process.env.QUEUE_MAX_WAIT_SECS ?? 300) * 1000;
+  const now = Date.now();
+  const alive: CallDoc[] = [];
+  for (const c of waiting) {
+    if (now - c.queuedAt!.getTime() > maxWait) await endQueued(c._id, "queue_timeout");
+    else alive.push(c);
+  }
+  const ready = alive.filter((c) => c.callerAnswered && !c.ring?.length && (!c.retryAt || c.retryAt.getTime() <= now));
+  if (!ready.length) return;
+  const [busy, reserved] = await Promise.all([busyMap(), reservedAgentIds()]);
+  const free = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray())
+    .filter((a) => isOnline(a) && !busy.has(String(a._id)) && !reserved.has(String(a._id)));
+  for (const c of ready) {
+    if (!free.length) break;
+    const agents = free.splice(0, free.length); // every free agent rings for this caller
+    const ring: RingEntry[] = agents.map((a) => ({ agentId: a._id, sipUsername: a.sipUsername!, legId: null, sipLegId: null, state: "ringing" }));
+    const call = await calls().findOneAndUpdate(
+      { _id: c._id, endedAt: null, agentId: null, "ring.0": { $exists: false } }, // only one tick can take this caller
+      { $set: { ring, retryAt: null }, $addToSet: { ringedAgentIds: { $each: agents.map((a) => a._id) } } },
+      { returnDocument: "after" },
+    );
+    if (!call) continue;
+    for (const e of ring) void notifyAgent(e.agentId, { title: "Incoming call", body: call.fromNumber, tag: "call", requireInteraction: true, kind: "incoming" }, 30);
+    await Promise.all(ring.map((e) => ringAgent(call, e)));
+  }
 }
 
 /** Nobody is left to answer: reject the caller and tell the agents who were rung (or everyone, if nobody could be) */
@@ -153,7 +216,11 @@ async function entryDone(callId: string, agentId: string, state: "declined" | "t
     { $set: { "ring.$.state": state } },
   );
   const c = await calls().findOne({ _id: callId });
-  if (c && !c.endedAt && !c.agentId && !c.ring?.some((e) => e.state === "ringing")) await endMissed(callId, state === "timeout" ? "no_answer" : "all_declined");
+  if (c && !c.endedAt && !c.agentId && !c.ring?.some((e) => e.state === "ringing")) {
+    // a queued caller goes back to waiting; everyone else is told the call was missed
+    if (c.queuedAt) await calls().updateOne({ _id: callId, agentId: null, endedAt: null }, { $set: { ring: [], retryAt: new Date(Date.now() + 8000) } });
+    else await endMissed(callId, state === "timeout" ? "no_answer" : "all_declined");
+  }
 }
 
 /** Ring one agent's browser. The caller is NOT answered yet, so they keep hearing ringing. */
@@ -230,6 +297,7 @@ async function onAnswered(p: any, at: string) {
   const { call, leg } = found;
 
   if (call.direction === "inbound" && leg === "peer") {
+    if (call.queuedAt && !call.agentId && !call.endedAt) return speakToCaller(call); // waiting in the queue
     // both sides are now answered: connect them, then start recording
     if (call.endedAt || !call.agentLegId) return;
     const client_state = encodeState({ callId: call._id, leg: "peer" });
@@ -271,6 +339,14 @@ async function takeCall(call: CallDoc, winner: string) {
   const name = (await users().findOne({ _id: new ObjectId(winner) }))?.name ?? "another agent";
   for (const e of others) void notifyAgent(e.agentId, { title: "Call answered", body: `${name} took the call from ${call.fromNumber}`, tag: "call" }, 60);
   await Promise.all(others.flatMap((e) => [e.legId, e.sipLegId]).filter((id): id is string => !!id).map(hangup));
+  if (call.callerAnswered) {
+    // a queued caller is already answered and on hold: stop the music and connect them straight away
+    const client_state = encodeState({ callId: call._id, leg: "peer" });
+    await callAction(call.peerLegId!, "playback_stop", {}).catch(() => {});
+    await callAction(call.peerLegId!, "bridge", { call_control_id: call.agentLegId, client_state, command_id: `bridge-${call._id}` });
+    await callAction(call.peerLegId!, "record_start", { format: "mp3", channels: "dual", client_state, command_id: `record-${call._id}` });
+    return;
+  }
   await callAction(call.peerLegId!, "answer", {
     client_state: encodeState({ callId: call._id, leg: "peer" }),
     command_id: `answer-${call._id}`,
@@ -309,6 +385,7 @@ async function onInboundHangup(p: any, found: NonNullable<Awaited<ReturnType<typ
   // the caller hung up while it was still ringing: stop all phones. Otherwise end the other side.
   if (leg === "peer") await hangupRing(row);
   else if (row.peerLegId) await hangup(row.peerLegId);
+  void tickQueue().catch(() => {}); // an agent may be free now
 }
 
 async function onHangup(p: any, at: string) {
@@ -334,6 +411,7 @@ async function onHangup(p: any, at: string) {
   const row = await calls().findOne({ _id: call._id });
   const other = leg === "agent" ? row?.peerLegId : row?.agentLegId;
   if (other) await hangup(other);
+  void tickQueue().catch(() => {}); // an agent may be free now
 }
 
 async function onRecording(p: any, later: (job: () => Promise<void>) => void) {
@@ -413,6 +491,11 @@ export async function handleEvent(type: string, p: any, at: string, later: (job:
   }
   if (type === "call.answered") return onAnswered(p, at);
   if (type === "call.hangup") return onHangup(p, at);
+  if (type === "call.speak.ended") {
+    const found = await findCall(p);
+    if (found?.leg === "peer" && found.call.queuedAt && !found.call.agentId && !found.call.endedAt) await playHoldMusic(found.call);
+    return;
+  }
   if (type === "call.recording.saved") return onRecording(p, later);
   if (type.startsWith("message.")) return onMessage(type, p);
 }

@@ -67,7 +67,7 @@ export default async function Profile({ searchParams }: { searchParams: Promise<
           </form>
         </section>
 
-        <section className={`${card} xl:col-span-2`}>
+        {/* <section className={`${card} xl:col-span-2`}>
           <h2 className="mb-3 font-semibold">Change password</h2>
           <form action={changeMyPassword} className="grid gap-2 sm:grid-cols-3">
             <input name="current" type="password" required placeholder="Current password" autoComplete="current-password" className={input} />
@@ -76,7 +76,7 @@ export default async function Profile({ searchParams }: { searchParams: Promise<
             <button className={`${button} sm:col-span-3 sm:justify-self-start`}>Change password</button>
           </form>
           <p className="mt-2 text-xs text-muted">Other devices that are logged in with the old password will be logged out.</p>
-        </section>
+        </section> */}
       </div>
     </>
   );

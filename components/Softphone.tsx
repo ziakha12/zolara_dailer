@@ -215,15 +215,42 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     return () => { clearInterval(t1); clearInterval(t2); document.title = title; navigator.vibrate?.(0); };
   }, [incoming]);
 
-  // desktop notification, so a call is noticed from another tab or app
+  // Notification with Accept / Reject buttons, so a call is noticed (and can be answered) from another tab, app or a minimized browser.
+  // Only shown when this tab is not in front: otherwise the dialog in the page is enough.
   useEffect(() => {
-    if (!incoming || !peer || typeof Notification === "undefined" || Notification.permission !== "granted") return;
-    try {
-      const note = new Notification("Incoming call", { body: peer, requireInteraction: true, tag: "call" });
-      note.onclick = () => { window.focus(); note.close(); };
-      return () => note.close();
-    } catch { /* some mobile browsers do not allow this */ }
+    if (!incoming || !peer || typeof Notification === "undefined" || Notification.permission !== "granted" || !("serviceWorker" in navigator)) return;
+    if (document.visibilityState === "visible" && document.hasFocus()) return;
+    let gone = false;
+    navigator.serviceWorker.ready.then(async (reg) => {
+      if (gone) return;
+      const open = await reg.getNotifications({ tag: "call" });
+      if (open.some((n) => n.data?.kind === "incoming")) return; // the push message already showed it
+      await reg.showNotification("Incoming call", {
+        body: peer, tag: "call", requireInteraction: true, data: { kind: "incoming", url: "/agent" },
+        actions: [{ action: "accept", title: "Accept" }, { action: "reject", title: "Reject" }],
+      } as NotificationOptions);
+    }).catch(() => { /* some browsers do not allow this */ });
+    return () => {
+      gone = true;
+      navigator.serviceWorker.ready
+        .then((reg) => reg.getNotifications({ tag: "call" }))
+        .then((list) => list.filter((n) => n.data?.kind === "incoming").forEach((n) => n.close()))
+        .catch(() => {});
+    };
   }, [incoming, peer]);
+
+  // the Accept / Reject buttons of the notification are handled by the service worker, which tells this page
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const onMessage = (e: MessageEvent) => {
+      if (e.data?.type !== "call-action") return;
+      const x = call.current;
+      if (!x || x.direction !== "inbound" || x.state !== "ringing") return;
+      if (e.data.action === "accept") x.answer(); else if (e.data.action === "reject") x.hangup();
+    };
+    navigator.serviceWorker.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+  }, []);
 
   useEffect(() => {
     const fill = (e: Event) => setTo((e as CustomEvent<string>).detail);
@@ -339,19 +366,18 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
       )}
 
       {incoming ? (
-        <div role="alertdialog" aria-label="Incoming call" className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-slate-900 px-6 py-16 text-white">
-          <div className="text-center">
-            <p className="animate-pulse text-sm uppercase tracking-widest text-slate-300">Incoming call</p>
-            <p className="mt-4 break-all text-4xl font-semibold">{peer}</p>
-          </div>
-          <div className="flex w-full max-w-xs justify-between">
-            <div className="flex flex-col items-center gap-2 text-sm">
-              <button aria-label="Reject" onClick={() => call.current?.hangup()} className={`${round} bg-red-600`}><PhoneIcon className="h-8 w-8 rotate-[135deg]" /></button>
-              Decline
-            </div>
-            <div className="flex flex-col items-center gap-2 text-sm">
-              <button aria-label="Answer" onClick={() => call.current?.answer()} className={`${round} bg-green-600 ring-4 ring-green-400/50`}><PhoneIcon className="h-8 w-8" /></button>
-              Accept
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+          <div role="alertdialog" aria-modal="true" aria-label="Incoming call" className="w-full max-w-sm rounded-3xl border border-line bg-surface p-6 text-center text-fg shadow-2xl">
+            <span className="mx-auto flex h-16 w-16 animate-pulse items-center justify-center rounded-full bg-ok text-ok-fg ring-8 ring-ok/40"><PhoneIcon className="h-7 w-7" /></span>
+            <p className="mt-4 text-xs font-semibold uppercase tracking-widest text-muted">Incoming call</p>
+            <p className="mt-1 break-all text-3xl font-bold tracking-tight">{peer}</p>
+            <div className="mt-6 grid grid-cols-2 gap-3">
+              <button aria-label="Reject" onClick={() => call.current?.hangup()} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-red-600 py-3 font-semibold text-white shadow-sm transition hover:bg-red-700 active:scale-95`}>
+                <PhoneIcon className="h-5 w-5 rotate-[135deg]" />Reject
+              </button>
+              <button aria-label="Answer" onClick={() => call.current?.answer()} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-green-600 py-3 font-semibold text-white shadow-sm transition hover:bg-green-700 active:scale-95`}>
+                <PhoneIcon className="h-5 w-5" />Accept
+              </button>
             </div>
           </div>
         </div>

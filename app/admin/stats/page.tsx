@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { ArrowInIcon, ArrowOutIcon, CheckCircleIcon, ClockIcon, PhoneIcon } from "@/components/Icons";
+import TeamStatus from "@/components/TeamStatus";
 import { BarChart, Donut, Kpi, Leaderboard, Mini, Panel } from "@/components/dashboard";
 import { Avatar, Badge, FilterBar, SectionTitle, Table, Title } from "@/components/ui";
 import { requireRole } from "@/lib/auth";
@@ -105,17 +106,8 @@ export default async function Stats({ searchParams }: { searchParams: Promise<SP
             name: a.name, calls: a.total, sub: `${fmtDuration(a.talk)} talk`,
           }))} />
         </Panel>
-        <Panel title="Agents now" note={`${onlineNow} of ${live.length} online`}>
-          <ul className="flex flex-col gap-3">
-            {live.map((a) => (
-              <li key={String(a._id)} className="flex items-center gap-3 text-sm">
-                <Avatar name={a.name} size={32} />
-                <span className="font-medium">{a.name}</span>
-                <span className="ml-auto"><Badge value={isOnline(a) ? "online" : "offline"} /></span>
-              </li>
-            ))}
-            {!live.length && <li className="py-6 text-center text-sm text-faint">No active agents</li>}
-          </ul>
+        <Panel title="Agents now" note={`${onlineNow} of ${live.length} online · live`}>
+          <TeamStatus />
         </Panel>
         <Panel title="Recent calls" note="Latest in this period">
           <ul className="flex flex-col gap-3">

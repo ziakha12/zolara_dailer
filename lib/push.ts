@@ -3,7 +3,7 @@ import { ObjectId } from "mongodb";
 import * as webpush from "web-push";
 import { pushSubscriptions } from "./db";
 
-export type Alert = { title: string; body: string; tag: string; url?: string; requireInteraction?: boolean };
+export type Alert = { title: string; body: string; tag: string; url?: string; requireInteraction?: boolean; kind?: "incoming" };
 
 let ready: boolean | null = null;
 function configure() {

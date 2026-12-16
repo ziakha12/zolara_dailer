@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ChatIcon, PhoneIcon } from "@/components/Icons";
 import { api } from "@/components/Softphone";
+import TeamStatus from "@/components/TeamStatus";
 import { Badge, Title, card, ghost } from "@/components/ui";
 
 export default function RecentCalls() {
@@ -16,6 +17,10 @@ export default function RecentCalls() {
   }, []);
   return (
     <>
+      <section className={`${card} mb-6`}>
+        <h2 className="mb-3 text-sm font-semibold">Team</h2>
+        <TeamStatus />
+      </section>
       <Title>Recent Calls</Title>
       <ul className="flex flex-col gap-2">
         {calls.map((c) => {
