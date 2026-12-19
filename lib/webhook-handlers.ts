@@ -115,9 +115,12 @@ async function inboundNew(p: any) {
     hangupCause: null, startedAt: new Date(), answeredAt: null, endedAt: null, durationSeconds: 0,
   };
   // inboundLegId is unique: a redelivered webhook does not create a second call
-  const call = (await calls().findOneAndUpdate(
-    { inboundLegId: String(p.call_control_id) }, { $setOnInsert: fresh }, { upsert: true, returnDocument: "after" },
-  ))!;
+  const before = await calls().findOneAndUpdate(
+    { inboundLegId: String(p.call_control_id) }, { $setOnInsert: fresh }, { upsert: true, returnDocument: "before" },
+  );
+  // Telnyx sends a webhook again when it thinks we were too slow. That must never ring the agents a second time.
+  if (before) return;
+  const call = (await calls().findOne({ inboundLegId: String(p.call_control_id) }))!;
   if (call.endedAt) return;
   if (call.queuedAt) return holdCaller(call);
   if (!call.ring?.length) {
@@ -290,7 +293,7 @@ async function linkSipLeg(p: any) {
   const pick = pool.find(({ c }) => c._id === header("x-call-id"))
     ?? pool.find(({ c }) => !!p.call_session_id && c.callSessionId === p.call_session_id)
     ?? pool[0]; // newest ringing call for that agent
-  if (!pick) throw new Error("Could not tell which agent this ringing leg belongs to");
+  if (!pick) { console.warn("ring: could not tell which agent this leg belongs to", p.call_control_id); return; } // do not fail the webhook: Telnyx would keep retrying it
   await setRingLeg(pick.c._id, String(pick.e.agentId), "sipLegId", String(p.call_control_id));
 }
 
@@ -319,7 +322,7 @@ async function onAnswered(p: any, at: string) {
   if (call.direction === "inbound" && leg === "agent") {
     if (call.endedAt) return hangup(p.call_control_id);
     const agent = found.agent ?? (call.ring?.length === 1 ? String(call.ring[0].agentId) : null);
-    if (!agent) throw new Error("Could not tell which agent answered");
+    if (!agent) { console.warn("ring: could not tell which agent answered", p.call_control_id); return; }
     // the first agent to accept wins; this single atomic update lets only one of them through
     const won = await calls().findOneAndUpdate(
       { _id: call._id, endedAt: null, agentId: null, ring: { $elemMatch: { agentId: new ObjectId(agent) } } },
@@ -509,4 +512,21 @@ export async function handleEvent(type: string, p: any, at: string, later: (job:
   }
   if (type === "call.recording.saved") return onRecording(p, later);
   if (type.startsWith("message.")) return onMessage(type, p);
+}
+
+/**
+ * The agent pressed Reject in the browser. Do not wait for Telnyx to report it: end this agent's legs
+ * ourselves, remember the refusal, and release the caller if nobody else is left to ring.
+ */
+export async function declineCall(agentId: string, callId?: string) {
+  const me = new ObjectId(agentId);
+  const rows = await calls().find({
+    ...(callId ? { _id: callId } : {}), direction: "inbound", endedAt: null, agentId: null,
+    ring: { $elemMatch: { agentId: me, state: "ringing" } },
+  }).toArray();
+  for (const c of rows) {
+    const e = c.ring!.find((x) => String(x.agentId) === agentId)!;
+    await Promise.all([e.legId, e.sipLegId].filter((id): id is string => !!id).map(hangup));
+    await entryDone(c._id, agentId, "declined");
+  }
 }

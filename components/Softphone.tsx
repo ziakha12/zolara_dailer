@@ -44,6 +44,13 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [notif, setNotif] = useState<"unsupported" | "default" | "granted" | "denied">("granted");
   const [notifNote, setNotifNote] = useState("");
 
+  /** Reject an incoming call: hang up here, and tell the server so it stops ringing this agent for good */
+  const rejectIncoming = () => {
+    const x = call.current;
+    const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
+    x?.hangup();
+    api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
+  };
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
 
   const clearCall = () => {
@@ -88,7 +95,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         if (n.type !== "callUpdate" || !n.call) return;
         const x = n.call;
         if (call.current && call.current.id !== x.id) {
-          if (x.state === "ringing" && x.direction === "inbound") x.hangup(); // already on a call
+          if (x.state === "ringing" && x.direction === "inbound") { x.hangup(); api("/api/agent/calls/decline", "POST", {}).catch(() => {}); } // already on a call
           return;
         }
         if (END.includes(x.state)) {
@@ -248,7 +255,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
       if (e.data?.type !== "call-action") return;
       const x = call.current;
       if (!x || x.direction !== "inbound" || x.state !== "ringing") return;
-      if (e.data.action === "accept") x.answer(); else if (e.data.action === "reject") x.hangup();
+      if (e.data.action === "accept") x.answer(); else if (e.data.action === "reject") rejectIncoming();
     };
     navigator.serviceWorker.addEventListener("message", onMessage);
     return () => navigator.serviceWorker.removeEventListener("message", onMessage);
@@ -374,7 +381,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
             <p className="mt-4 text-xs font-semibold uppercase tracking-widest text-muted">Incoming call</p>
             <p className="mt-1 break-all text-3xl font-bold tracking-tight">{peer}</p>
             <div className="mt-6 grid grid-cols-2 gap-3">
-              <button aria-label="Reject" onClick={() => call.current?.hangup()} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-red-600 py-3 font-semibold text-white shadow-sm transition hover:bg-red-700 active:scale-95`}>
+              <button aria-label="Reject" onClick={rejectIncoming} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-red-600 py-3 font-semibold text-white shadow-sm transition hover:bg-red-700 active:scale-95`}>
                 <PhoneIcon className="h-5 w-5 rotate-[135deg]" />Reject
               </button>
               <button aria-label="Answer" onClick={() => call.current?.answer()} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-green-600 py-3 font-semibold text-white shadow-sm transition hover:bg-green-700 active:scale-95`}>
