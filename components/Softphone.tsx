@@ -45,24 +45,17 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [notifNote, setNotifNote] = useState("");
 
   /** Reject an incoming call: hang up here, and tell the server so it stops ringing this agent for good */
-  // const rejectIncoming = () => {
-  //   const x = call.current;
-  //   const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
-  //   x?.hangup();
-  //   api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
-  // };
-
   const rejectIncoming = () => {
     const x = call.current;
-    const headers = x?.options?.customHeaders ?? [];
-    const callId = headers.find((h: any) => (h.name ?? h.header_name)?.toLowerCase() === "x-call-id")?.value;
-    x?.hangup();
+    const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
+    if (x?.id) dismissed.current.add(x.id); // whatever the SDK says about this call from now on, it never rings again
+    try { x?.hangup(); } catch { /* already over */ }
     clearCall();
     api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
   };
-
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
 
+  const dismissed = useRef<Set<string>>(new Set()); // calls that were rejected or ended: late events for them are ignored
   const clearCall = () => {
     call.current = null;
     callRow.current = null;
@@ -104,8 +97,10 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         if (n.type === "userMediaError") return setError("Microphone not found or permission denied");
         if (n.type !== "callUpdate" || !n.call) return;
         const x = n.call;
+        if (dismissed.current.has(x.id)) { try { if (!END.includes(x.state)) x.hangup(); } catch { /* ignore */ } return; }
+        if (END.includes(x.state)) dismissed.current.add(x.id);
         if (call.current && call.current.id !== x.id) {
-          if (x.state === "ringing" && x.direction === "inbound") { x.hangup(); api("/api/agent/calls/decline", "POST", {}).catch(() => {}); } // already on a call
+          if (x.state === "ringing" && x.direction === "inbound") { dismissed.current.add(x.id); x.hangup(); api("/api/agent/calls/decline", "POST", {}).catch(() => {}); } // already on a call
           return;
         }
         if (END.includes(x.state)) {
