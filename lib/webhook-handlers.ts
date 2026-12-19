@@ -218,7 +218,12 @@ async function endMissed(callId: string, cause: string, tellEveryone = false) {
   if (!done) return;
   const who = tellEveryone ? (await users().find({ role: "agent", active: true }, { projection: { _id: 1 } }).toArray()).map((u) => u._id) : done.ringedAgentIds ?? [];
   await Promise.all(who.map((id) => notifyAgent(id, { title: "Missed call", body: done.fromNumber, tag: "call" }, 86400)));
-  await reject(done.peerLegId!);
+  // await reject(done.peerLegId!);
+
+  if (done.peerLegId) {
+    if (done.callerAnswered) await hangup(done.peerLegId);
+    else await reject(done.peerLegId);
+  }
 }
 
 /** One agent will not answer (declined, timed out or could not be rung). If that was the last one, the call is missed. */
@@ -518,15 +523,38 @@ export async function handleEvent(type: string, p: any, at: string, later: (job:
  * The agent pressed Reject in the browser. Do not wait for Telnyx to report it: end this agent's legs
  * ourselves, remember the refusal, and release the caller if nobody else is left to ring.
  */
+// export async function declineCall(agentId: string, callId?: string) {
+//   const me = new ObjectId(agentId);
+//   const rows = await calls().find({
+//     ...(callId ? { _id: callId } : {}), direction: "inbound", endedAt: null, agentId: null,
+//     ring: { $elemMatch: { agentId: me, state: "ringing" } },
+//   }).toArray();
+//   for (const c of rows) {
+//     const e = c.ring!.find((x) => String(x.agentId) === agentId)!;
+//     await Promise.all([e.legId, e.sipLegId].filter((id): id is string => !!id).map(hangup));
+//     await entryDone(c._id, agentId, "declined");
+//   }
+// }
+
 export async function declineCall(agentId: string, callId?: string) {
   const me = new ObjectId(agentId);
   const rows = await calls().find({
-    ...(callId ? { _id: callId } : {}), direction: "inbound", endedAt: null, agentId: null,
-    ring: { $elemMatch: { agentId: me, state: "ringing" } },
+    ...(callId ? { _id: callId } : {}),
+    direction: "inbound",
+    endedAt: null,
+    agentId: null,
+    $or: [
+      { ring: { $elemMatch: { agentId: me, state: "ringing" } } },
+      { ringedAgentIds: me },
+    ],
   }).toArray();
+
   for (const c of rows) {
-    const e = c.ring!.find((x) => String(x.agentId) === agentId)!;
-    await Promise.all([e.legId, e.sipLegId].filter((id): id is string => !!id).map(hangup));
+    await calls().updateOne({ _id: c._id }, { $addToSet: { declinedBy: me } });
+    const e = c.ring?.find((x) => String(x.agentId) === agentId);
+    if (e) {
+      await Promise.all([e.legId, e.sipLegId].filter((id): id is string => !!id).map(hangup));
+    }
     await entryDone(c._id, agentId, "declined");
   }
 }

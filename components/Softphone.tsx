@@ -45,12 +45,22 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [notifNote, setNotifNote] = useState("");
 
   /** Reject an incoming call: hang up here, and tell the server so it stops ringing this agent for good */
+  // const rejectIncoming = () => {
+  //   const x = call.current;
+  //   const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
+  //   x?.hangup();
+  //   api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
+  // };
+
   const rejectIncoming = () => {
     const x = call.current;
-    const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
+    const headers = x?.options?.customHeaders ?? [];
+    const callId = headers.find((h: any) => (h.name ?? h.header_name)?.toLowerCase() === "x-call-id")?.value;
     x?.hangup();
+    clearCall();
     api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
   };
+
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
 
   const clearCall = () => {
