@@ -2,8 +2,8 @@
 import { ObjectId } from "mongodb";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { hashPassword, requireRole } from "@/lib/auth";
-import { logActivity, numbers, oid, recordings, users } from "@/lib/db";
+import { hashPassword, offlineIfNoSessions, requireRole, revokeSessions } from "@/lib/auth";
+import { logActivity, numbers, oid, recordings, sessions, users } from "@/lib/db";
 import { env, telnyx } from "@/lib/telnyx";
 import { saveRecordingAudio } from "@/lib/recordings";
 
@@ -12,6 +12,11 @@ function done(path: string, ok: string): never {
   redirect(`${path}?ok=${encodeURIComponent(ok)}`);
 }
 const fail = (path: string, msg: string): never => redirect(`${path}?error=${encodeURIComponent(msg)}`);
+/** forms on an agent's own page send back=/admin/agents/<id> so the admin returns there */
+const backTo = (form: FormData) => {
+  const b = String(form.get("back") ?? "");
+  return /^\/admin\/agents(\/[0-9a-f]{24})?$/.test(b) ? b : "/admin/agents";
+};
 
 export async function createAgent(form: FormData) {
   const admin = await requireRole("admin");
@@ -39,7 +44,7 @@ export async function createAgent(form: FormData) {
 
 export async function toggleAgent(form: FormData) {
   const admin = await requireRole("admin");
-  const path = "/admin/agents";
+  const path = backTo(form);
   const _id = oid(form.get("id"));
   const agent = (_id && (await users().findOne({ _id, role: "agent" }))) || fail(path, "Agent not found");
   try {
@@ -54,6 +59,7 @@ export async function toggleAgent(form: FormData) {
         $set: { active: false, presence: "offline", telnyxCredentialId: null, sipUsername: null }, $inc: { sessionVersion: 1 },
       });
       await numbers().updateMany({ agentId: agent._id }, { $set: { agentId: null } });
+      await revokeSessions(String(agent._id)); // logged out everywhere
     } else {
       const cred = (await telnyx("/telephony_credentials", "POST", {
         connection_id: env("TELNYX_CREDENTIAL_CONNECTION_ID"), name: `agent-${agent.email}`,
@@ -68,13 +74,56 @@ export async function toggleAgent(form: FormData) {
 export async function resetPassword(form: FormData) {
   const admin = await requireRole("admin");
   const password = String(form.get("password") ?? "");
-  if (password.length < 8) fail("/admin/agents", "Password must be at least 8 characters");
+  const path = backTo(form);
+  if (password.length < 8) fail(path, "Password must be at least 8 characters");
   const _id = oid(form.get("id"));
   const a = _id && (await users().findOneAndUpdate(
     { _id, role: "agent" }, { $set: { passwordHash: hashPassword(password) }, $inc: { sessionVersion: 1 } },
   ));
-  if (a) await logActivity(admin.id, "password_reset", a.email);
-  done("/admin/agents", "Password changed");
+  if (a) { await revokeSessions(String(a._id)); await offlineIfNoSessions(String(a._id)); await logActivity(admin.id, "password_reset", a.email); }
+  done(path, "Password changed. The agent was logged out of every device.");
+}
+
+/** Edit an agent's name and email */
+export async function updateAgent(form: FormData) {
+  const admin = await requireRole("admin");
+  const _id = oid(form.get("id"));
+  const path = _id ? `/admin/agents/${_id}` : "/admin/agents";
+  const name = String(form.get("name") ?? "").trim().replace(/\s+/g, " ");
+  const email = String(form.get("email") ?? "").trim().toLowerCase();
+  if (name.length < 2 || name.length > 60) fail(path, "Enter a name between 2 and 60 characters");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail(path, "Enter a valid email address");
+  const agent = (_id && (await users().findOne({ _id, role: "agent" }))) || fail("/admin/agents", "Agent not found");
+  if (email !== agent.email && (await users().findOne({ email }))) fail(path, "This email is already in use by someone else");
+  await users().updateOne({ _id: agent._id }, { $set: { name, email } });
+  await logActivity(admin.id, "agent_edited", `${agent.email}${email !== agent.email ? ` → ${email}` : ""}${name !== agent.name ? ` (name: ${agent.name} → ${name})` : ""}`);
+  done(path, "Details saved");
+}
+
+/** Log an agent out of one browser */
+export async function logOutAgentDevice(form: FormData) {
+  const admin = await requireRole("admin");
+  const _id = oid(form.get("id"));
+  const path = _id ? `/admin/agents/${_id}` : "/admin/agents";
+  if (_id) {
+    await sessions().deleteOne({ _id: String(form.get("sid") ?? ""), userId: _id });
+    await offlineIfNoSessions(String(_id));
+    await logActivity(admin.id, "agent_device_logged_out", String(_id));
+  }
+  done(path, "Logged out of that device");
+}
+
+/** Log an agent out of every browser */
+export async function logOutAgentEverywhere(form: FormData) {
+  const admin = await requireRole("admin");
+  const _id = oid(form.get("id"));
+  const path = _id ? `/admin/agents/${_id}` : "/admin/agents";
+  if (_id) {
+    await revokeSessions(String(_id));
+    await offlineIfNoSessions(String(_id));
+    await logActivity(admin.id, "agent_logged_out_everywhere", String(_id));
+  }
+  done(path, "Logged out of all devices");
 }
 
 /** Copy every purchased number in the Telnyx account into the database */

@@ -23,7 +23,7 @@ export default async function Recordings({ searchParams }: { searchParams: Promi
   ]);
   return (
     <>
-      <Title note="Audio files are saved in your">Call Recordings</Title>
+      <Title note="Audio files">Call Recordings</Title>
       {callId
         ? <p className="mb-3 text-sm"><Link className="text-accent-text underline" href="/admin/recordings">View all recordings</Link></p>
         : <FilterBar f={f} agents={agents} show={["direction", "search"]} />}

@@ -17,7 +17,7 @@ export type CallDoc = {
   /** inbound ring-all: everyone who was rung, and who picked up first */
   ring?: RingEntry[]; ringedAgentIds?: ObjectId[];
   /** queue: set while every agent was busy and the caller is waiting on hold */
-  queuedAt?: Date | null; callerAnswered?: boolean; retryAt?: Date | null; callSessionId: string | null;
+  declinedBy?: ObjectId[]; queuedAt?: Date | null; callerAnswered?: boolean; retryAt?: Date | null; callSessionId: string | null;
   status: string; hangupCause: string | null; startedAt: Date; answeredAt: Date | null; endedAt: Date | null; durationSeconds: number;
 };
 export type RecordingDoc = {
@@ -30,6 +30,8 @@ export type MessageDoc = {
   _id: ObjectId; telnyxId?: string; agentId: ObjectId | null; direction: "inbound" | "outbound"; fromNumber: string;
   toNumber: string; body: string; media: unknown[]; status: string; error: string | null; createdAt: Date;
 };
+/** One login (one browser). The cookie holds the id; deleting the document logs that browser out. */
+export type SessionDoc = { _id: string; userId: ObjectId; ip: string; userAgent: string; device: string; createdAt: Date; lastSeenAt: Date; expiresAt: Date };
 export type ActivityDoc = { _id: ObjectId; userId: ObjectId | null; action: string; detail: string; createdAt: Date };
 export type PushSubDoc = { _id: ObjectId; userId: ObjectId; endpoint: string; keys: { p256dh: string; auth: string }; createdAt: Date; updatedAt: Date };
 export type EventDoc = { _id: string; eventType: string; payload: unknown; processed: boolean; error: string | null; receivedAt: Date };
@@ -48,6 +50,7 @@ export const numbers = () => database().collection<NumberDoc>("numbers");
 export const calls = () => database().collection<CallDoc>("calls");
 export const recordings = () => database().collection<RecordingDoc>("recordings");
 export const messages = () => database().collection<MessageDoc>("messages");
+export const sessions = () => database().collection<SessionDoc>("sessions");
 export const activity = () => database().collection<ActivityDoc>("activity");
 export const pushSubscriptions = () => database().collection<PushSubDoc>("pushSubscriptions");
 export const webhookEvents = () => database().collection<EventDoc>("webhookEvents");

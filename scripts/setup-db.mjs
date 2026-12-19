@@ -33,6 +33,8 @@ await ensureIndex("calls", { agentLegId: 1 });
 await ensureIndex("calls", { peerLegId: 1 });
 await ensureIndex("calls", { callSessionId: 1 });
 await ensureIndex("calls", { inboundLegId: 1 }, uniqueString("inboundLegId"));
+await ensureIndex("sessions", { userId: 1 });
+await ensureIndex("sessions", { expiresAt: 1 }, { expireAfterSeconds: 0 }); // expired logins clean themselves up
 await ensureIndex("recordings", { telnyxRecordingId: 1 }, { unique: true });
 await ensureIndex("recordings", { startedAt: -1 });
 await ensureIndex("recordings", { callId: 1 });

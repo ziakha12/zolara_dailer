@@ -2,16 +2,14 @@ import type { ObjectId } from "mongodb";
 import { calls, users } from "./db";
 import { isOnline } from "./presence";
 
-/** Calls that make an agent "busy": answered inbound calls and outbound calls that are still going */
-const ACTIVE = {
-  agentId: { $ne: null }, endedAt: null, status: { $in: ["answered", "dialing", "initiating"] },
-  startedAt: { $gt: new Date(0) }, // replaced per call below
-};
-
 /** agentId -> the call they are on right now */
 export async function busyMap() {
-  const rows = await calls().find({ ...ACTIVE, startedAt: { $gt: new Date(Date.now() - 3 * 3600_000) } }) // ignore calls whose hangup event was lost
-    .project<{ agentId: ObjectId; direction: string; startedAt: Date; answeredAt: Date | null }>({ agentId: 1, direction: 1, startedAt: 1, answeredAt: 1 }).toArray();
+  const recent = (ms: number) => new Date(Date.now() - ms);
+  // ignore calls whose hangup event was lost: an answered call counts for 3 h, one that is only dialing for 2 min
+  const rows = await calls().find({
+    agentId: { $ne: null }, endedAt: null,
+    $or: [{ status: "answered", startedAt: { $gt: recent(3 * 3600_000) } }, { status: { $in: ["dialing", "initiating"] }, startedAt: { $gt: recent(120_000) } }],
+  }).project<{ agentId: ObjectId; direction: string; startedAt: Date; answeredAt: Date | null }>({ agentId: 1, direction: 1, startedAt: 1, answeredAt: 1 }).toArray();
   return new Map(rows.map((r) => [String(r.agentId), { direction: r.direction, since: r.answeredAt ?? r.startedAt }]));
 }
 

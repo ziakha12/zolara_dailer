@@ -19,7 +19,7 @@ export default function TeamStatus({ meId }: { meId?: string }) {
   useEffect(() => {
     let alive = true;
     const load = () =>
-      fetch("/api/team", { cache: "no-store" }).then((r) => (r.ok ? r.json() : null)).then((t) => alive && t && setTeam(t)).catch(() => {});
+      fetch("/api/team", { cache: "no-store" }).then((r) => { if (r.status === 401) window.location.href = "/login"; return r.ok ? r.json() : null; }).then((t) => alive && t && setTeam(t)).catch(() => {});
     load();
     const poll = setInterval(() => document.visibilityState === "visible" && load(), 4000);
     const tick = setInterval(() => setNow(Date.now()), 1000);

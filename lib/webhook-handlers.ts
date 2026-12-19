@@ -176,14 +176,23 @@ export async function tickQueue() {
     if (now - c.queuedAt!.getTime() > maxWait) await endQueued(c._id, "queue_timeout");
     else alive.push(c);
   }
-  const ready = alive.filter((c) => c.callerAnswered && !c.ring?.length && (!c.retryAt || c.retryAt.getTime() <= now));
-  if (!ready.length) return;
+  const online = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray()).filter(isOnline);
+  const waitingFor: CallDoc[] = [];
+  for (const c of alive) {
+    if (!c.callerAnswered || c.ring?.length) continue;
+    const declined = new Set((c.declinedBy ?? []).map(String));
+    // everybody who is online has already pressed Reject (or nobody is online): stop waiting
+    if (!online.length || online.every((a) => declined.has(String(a._id)))) await endQueued(c._id, online.length ? "all_declined" : "no_agent_available");
+    else if (!c.retryAt || c.retryAt.getTime() <= now) waitingFor.push(c);
+  }
+  if (!waitingFor.length) return;
   const [busy, reserved] = await Promise.all([busyMap(), reservedAgentIds()]);
-  const free = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray())
-    .filter((a) => isOnline(a) && !busy.has(String(a._id)) && !reserved.has(String(a._id)));
-  for (const c of ready) {
-    if (!free.length) break;
-    const agents = free.splice(0, free.length); // every free agent rings for this caller
+  const free = online.filter((a) => !busy.has(String(a._id)) && !reserved.has(String(a._id)));
+  for (const c of waitingFor) {
+    const declined = new Set((c.declinedBy ?? []).map(String));
+    const agents = free.filter((a) => !declined.has(String(a._id)));
+    if (!agents.length) continue;
+    for (const a of agents) free.splice(free.indexOf(a), 1); // every free agent who did not decline rings for this caller
     const ring: RingEntry[] = agents.map((a) => ({ agentId: a._id, sipUsername: a.sipUsername!, legId: null, sipLegId: null, state: "ringing" }));
     const call = await calls().findOneAndUpdate(
       { _id: c._id, endedAt: null, agentId: null, "ring.0": { $exists: false } }, // only one tick can take this caller
@@ -211,6 +220,8 @@ async function endMissed(callId: string, cause: string, tellEveryone = false) {
 
 /** One agent will not answer (declined, timed out or could not be rung). If that was the last one, the call is missed. */
 async function entryDone(callId: string, agentId: string, state: "declined" | "timeout") {
+  // an agent who pressed Reject is never rung again for this call
+  if (state === "declined") await calls().updateOne({ _id: callId }, { $addToSet: { declinedBy: new ObjectId(agentId) } });
   await calls().updateOne(
     { _id: callId, ring: { $elemMatch: { agentId: new ObjectId(agentId), state: "ringing" } } },
     { $set: { "ring.$.state": state } },

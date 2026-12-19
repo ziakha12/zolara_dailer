@@ -8,6 +8,7 @@ import { button, card, ghost, input } from "./ui";
 export async function api(url: string, method = "GET", body?: unknown) {
   const res = await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
   const json = await res.json().catch(() => ({}));
+  if (res.status === 401) { window.location.href = "/login"; throw new Error("Logged out"); } // logged out from another device
   if (!res.ok) throw new Error(json.error || "Request failed");
   return json;
 }
@@ -34,6 +35,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const path = usePathname();
   const press = useLongPress();
   const audio = useRef<AudioContext | null>(null);
+  const ringBuffer = useRef<Promise<AudioBuffer> | null>(null);
   const statusRef = useRef(status);
   statusRef.current = status;
   const busy = useRef(false);        // a connection attempt is in progress
@@ -191,28 +193,28 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     return () => clearInterval(t);
   }, [state]);
 
-  // incoming call: ringtone, vibration and a flashing tab title
+  // incoming call: ringtone (a soft chime, /ring.mp3), vibration and a flashing tab title
   useEffect(() => {
     if (!incoming) return;
     const title = document.title;
-    let flash = false;
-    const ring = () => {
-      const ctx = audio.current;
-      if (ctx) {
-        ctx.resume().catch(() => {});
-        for (const [freq, at] of [[880, 0], [660, 0.25], [880, 0.5], [660, 0.75]]) {
-          const o = ctx.createOscillator(), g = ctx.createGain();
-          o.frequency.value = freq; g.gain.value = 0.25;
-          o.connect(g).connect(ctx.destination);
-          o.start(ctx.currentTime + at); o.stop(ctx.currentTime + at + 0.2);
-        }
-      }
-      navigator.vibrate?.([400, 200, 400]);
-    };
+    let flash = false, stopped = false, source: AudioBufferSourceNode | null = null;
+    const ctx = audio.current;
+    if (ctx) {
+      ctx.resume().catch(() => {});
+      (ringBuffer.current ??= fetch("/ring.mp3").then((r) => r.arrayBuffer()).then((b) => ctx.decodeAudioData(b)))
+        .then((buffer) => {
+          if (stopped) return;
+          const gain = ctx.createGain(); gain.gain.value = 0.9;
+          source = ctx.createBufferSource(); source.buffer = buffer; source.loop = true;
+          source.connect(gain).connect(ctx.destination); source.start();
+        })
+        .catch(() => { ringBuffer.current = null; });
+    }
+    const buzz = () => navigator.vibrate?.([400, 200, 400]);
     const blink = () => { flash = !flash; document.title = flash ? "📞 Incoming call" : title; };
-    ring();
-    const t1 = setInterval(ring, 2000), t2 = setInterval(blink, 700);
-    return () => { clearInterval(t1); clearInterval(t2); document.title = title; navigator.vibrate?.(0); };
+    buzz();
+    const t1 = setInterval(buzz, 2000), t2 = setInterval(blink, 700);
+    return () => { stopped = true; try { source?.stop(); } catch { /* already stopped */ } clearInterval(t1); clearInterval(t2); document.title = title; navigator.vibrate?.(0); };
   }, [incoming]);
 
   // Notification with Accept / Reject buttons, so a call is noticed (and can be answered) from another tab, app or a minimized browser.

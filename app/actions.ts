@@ -1,7 +1,7 @@
 "use server";
 import { redirect } from "next/navigation";
 import { createSession, currentUser, destroySession, verifyPassword } from "@/lib/auth";
-import { logActivity, oid, users } from "@/lib/db";
+import { logActivity, oid, sessions, users } from "@/lib/db";
 
 const attempts = new Map<string, { n: number; until: number }>();
 
@@ -22,10 +22,10 @@ export async function login(_: string, form: FormData) {
 
 export async function logout() {
   const user = await currentUser();
+  await destroySession();
   if (user) {
-    await users().updateOne({ _id: oid(user.id)! }, { $set: { presence: "offline" } });
+    if (!(await sessions().countDocuments({ userId: oid(user.id)! }))) await users().updateOne({ _id: oid(user.id)! }, { $set: { presence: "offline" } });
     await logActivity(user.id, "logout");
   }
-  await destroySession();
   redirect("/login");
 }

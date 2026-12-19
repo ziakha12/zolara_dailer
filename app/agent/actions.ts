@@ -1,8 +1,8 @@
 "use server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { createSession, hashPassword, requireRole, verifyPassword } from "@/lib/auth";
-import { logActivity, oid, users } from "@/lib/db";
+import { createSession, hashPassword, offlineIfNoSessions, requireRole, revokeSessions, verifyPassword } from "@/lib/auth";
+import { logActivity, oid, sessions, users } from "@/lib/db";
 
 const back = (kind: "ok" | "error", msg: string): never => {
   revalidatePath("/agent", "layout"); // the top bar shows the name
@@ -26,6 +26,7 @@ export async function changeMyPassword(form: FormData) {
   const version = row.sessionVersion + 1;
   // other devices are logged out; this browser gets a fresh session
   await users().updateOne({ _id: row._id }, { $set: { passwordHash: hashPassword(next), sessionVersion: version } });
+  await revokeSessions(String(row._id));
   await createSession(String(row._id), version);
   await logActivity(row._id, "password_changed");
   back("ok", "Password changed");
@@ -50,4 +51,14 @@ export async function changeMyName(form: FormData) {
   await users().updateOne({ _id: row._id }, { $set: { name } });
   await logActivity(row._id, "name_changed", `${row.name} → ${name}`);
   back("ok", "Name changed");
+}
+
+/** Log one of my own browsers out (this one included) */
+export async function logOutMyDevice(form: FormData) {
+  const user = await requireRole("agent");
+  const sid = String(form.get("sid") ?? "");
+  await sessions().deleteOne({ _id: sid, userId: oid(user.id)! });
+  await offlineIfNoSessions(user.id);
+  await logActivity(user.id, "device_logged_out");
+  redirect(sid === user.sessionId ? "/login" : "/agent/stats?ok=" + encodeURIComponent("Logged out of that device"));
 }
