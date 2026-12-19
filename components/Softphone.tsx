@@ -48,6 +48,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const rejectIncoming = () => {
     const x = call.current;
     const callId = x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value;
+    console.info("[softphone v4]", new Date().toISOString().slice(11, 23), "REJECT pressed", String(x?.id).slice(0, 8), x?.state);
     if (x?.id) dismissed.current.add(x.id); // whatever the SDK says about this call from now on, it never rings again
     try { x?.hangup(); } catch { /* already over */ }
     clearCall();
@@ -94,6 +95,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         retry.current = setTimeout(revive, 8000);
       });
       c.on("telnyx.notification", (n: any) => {
+        try { console.info("[softphone v4]", new Date().toISOString().slice(11, 23), n.type, n.call ? `${String(n.call.id).slice(0, 8)} ${n.call.direction} ${n.call.state}` : "", dismissed.current.size ? `dismissed=${dismissed.current.size}` : ""); } catch { /* logging only */ }
         if (n.type === "userMediaError") return setError("Microphone not found or permission denied");
         if (n.type !== "callUpdate" || !n.call) return;
         const x = n.call;
