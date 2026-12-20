@@ -102,7 +102,15 @@ async function inboundNew(p: any) {
   const number = await numbers().findOne({ number: String(p.to) });
   if (!number) return; // not one of our numbers
   const [busy, reserved] = await Promise.all([busyMap(), reservedAgentIds()]);
-  const online = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray()).filter(isOnline);
+  const everyone = (await users().find({ role: "agent", active: true, sipUsername: { $nin: [null, ""] } }).toArray()).filter(isOnline);
+  // Some callers' phones/carriers dial again straight after a reject. An agent who just rejected this caller is not rung again for a short while.
+  const blockSecs = Number(process.env.REDIAL_BLOCK_SECS ?? 60);
+  const recent = blockSecs > 0
+    ? await calls().find({ direction: "inbound", fromNumber: String(p.from), startedAt: { $gt: new Date(Date.now() - blockSecs * 1000) }, "declinedBy.0": { $exists: true } }).toArray()
+    : [];
+  const snoozed = new Set(recent.flatMap((c) => (c.declinedBy ?? []).map(String)));
+  const online = everyone.filter((a) => !snoozed.has(String(a._id)));
+  const allSnoozed = everyone.length > 0 && !online.length;
   const agents = online.filter((a) => !busy.has(String(a._id)) && !reserved.has(String(a._id)));
   // everybody is online but busy: the caller waits in the queue instead of being turned away
   const queue = !agents.length && online.length > 0;
@@ -124,7 +132,7 @@ async function inboundNew(p: any) {
   if (call.endedAt) return;
   if (call.queuedAt) return holdCaller(call);
   if (!call.ring?.length) {
-    await endMissed(call._id, "no_agent_available", true);
+    await endMissed(call._id, allSnoozed ? "redial_blocked" : "no_agent_available", !allSnoozed);
     return;
   }
   // alert the agents' devices too, in case the dialer tab is in the background or closed
