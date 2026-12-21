@@ -24,7 +24,7 @@ export async function teamStatus() {
   const [agents, busy, waiting] = await Promise.all([
     users().find({ role: "agent", active: true }).sort({ name: 1 }).toArray(),
     busyMap(),
-    calls().find({ queuedAt: { $ne: null }, endedAt: null, agentId: null }).sort({ queuedAt: 1 }).project<{ queuedAt: Date }>({ queuedAt: 1 }).toArray(),
+    calls().find({ queuedAt: { $ne: null }, endedAt: null, agentId: null }).sort({ queuedAt: 1 }).project<{ queuedAt: Date; fromNumber: string }>({ queuedAt: 1, fromNumber: 1 }).toArray(),
   ]);
   return {
     agents: agents.map((a) => {
@@ -34,5 +34,7 @@ export async function teamStatus() {
     }),
     waiting: waiting.length,
     oldestWaiting: waiting[0]?.queuedAt ?? null,
+    // who is waiting, oldest first: position 1 gets the next free agent
+    queue: waiting.map((w, i) => ({ position: i + 1, from: w.fromNumber, since: w.queuedAt })),
   };
 }

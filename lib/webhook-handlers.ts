@@ -140,7 +140,12 @@ async function inboundNew(p: any) {
   await Promise.all(call.ring.map((e) => ringAgent(call, e)));
 }
 
-const HOLD_MESSAGE = "All of our agents are busy right now. Please stay on the line. The next available agent will answer your call.";
+const holdMessage = (position: number) =>
+  `All of our agents are busy right now. You are number ${position} in the queue. Please stay on the line. The next available agent will answer your call.`;
+
+/** 1 = next to be answered */
+const queuePosition = async (call: CallDoc) =>
+  1 + (await calls().countDocuments({ queuedAt: { $ne: null, $lt: call.queuedAt! }, endedAt: null, agentId: null, _id: { $ne: call._id } }));
 
 /** Queue: answer the caller so they are not cut off, then tell them to wait. Hold music follows when the message ends. */
 async function holdCaller(call: CallDoc) {
@@ -148,9 +153,9 @@ async function holdCaller(call: CallDoc) {
   await calls().updateOne({ _id: call._id }, { $set: { callerAnswered: true } });
 }
 
-const speakToCaller = (call: CallDoc) =>
+const speakToCaller = async (call: CallDoc) =>
   callAction(call.peerLegId!, "speak", {
-    payload: HOLD_MESSAGE, voice: "female", language: "en-US",
+    payload: holdMessage(await queuePosition(call)), voice: "female", language: "en-US",
     client_state: encodeState({ callId: call._id, leg: "peer" }), command_id: `speak-${call._id}`,
   });
 

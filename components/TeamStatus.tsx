@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import { Avatar } from "./ui";
 
 type Member = { id: string; name: string; status: "free" | "busy" | "offline"; since: string | null; direction: string | null };
-type Team = { agents: Member[]; waiting: number; oldestWaiting: string | null };
+type Waiting = { position: number; from: string; since: string };
+type Team = { agents: Member[]; waiting: number; oldestWaiting: string | null; queue?: Waiting[] };
 
 const clock = (from: string | null, now: number) => {
   if (!from) return "";
@@ -32,10 +33,21 @@ export default function TeamStatus({ meId }: { meId?: string }) {
   return (
     <div>
       {team.waiting > 0 && (
-        <div className="mb-3 flex items-center gap-2 rounded-xl bg-warn/20 px-3 py-2 text-sm font-semibold text-fg">
-          <span className="h-2 w-2 animate-pulse rounded-full bg-warn" />
-          {team.waiting} {team.waiting === 1 ? "caller is" : "callers are"} waiting
-          <span className="ml-auto tabular-nums font-medium">{clock(team.oldestWaiting, now)}</span>
+        <div className="mb-3 rounded-xl bg-warn/20 px-3 py-2 text-sm text-fg">
+          <div className="flex items-center gap-2 font-semibold">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-warn" />
+            {team.waiting} {team.waiting === 1 ? "caller is" : "callers are"} waiting in the queue
+          </div>
+          <ol className="mt-1.5 flex flex-col gap-1">
+            {(team.queue ?? []).slice(0, 8).map((w) => (
+              <li key={w.position} className="flex items-center gap-2">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full bg-warn/40 text-xs font-bold">{w.position}</span>
+                <span className="min-w-0 flex-1 truncate tabular-nums">{w.from}</span>
+                <span className="tabular-nums font-medium">{clock(w.since, now)}</span>
+              </li>
+            ))}
+            {(team.queue?.length ?? 0) > 8 && <li className="text-xs text-muted">+ {(team.queue?.length ?? 0) - 8} more</li>}
+          </ol>
         </div>
       )}
       <ul className="flex flex-col gap-2.5">
