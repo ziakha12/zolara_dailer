@@ -16,7 +16,11 @@ export async function busyMap() {
 /** Agents being rung for a queued call right now, so that the same agent is not offered two calls at once */
 export async function reservedAgentIds() {
   const rows = await calls().find({ queuedAt: { $ne: null }, endedAt: null, agentId: null, "ring.0": { $exists: true } }).project<{ ring: { agentId: ObjectId; state: string }[] }>({ ring: 1 }).toArray();
-  return new Set(rows.flatMap((r) => r.ring.filter((e) => e.state === "ringing").map((e) => String(e.agentId))));
+  const ringing = new Set(rows.flatMap((r) => r.ring.filter((e) => e.state === "ringing").map((e) => String(e.agentId))));
+  // a colleague who is being offered a transferred call right now is not offered another one
+  const xfers = await calls().find({ "transfer.state": "ringing", endedAt: null }).project<{ transfer: { toAgentId: ObjectId } }>({ "transfer.toAgentId": 1 }).toArray();
+  for (const x of xfers) ringing.add(String(x.transfer.toAgentId));
+  return ringing;
 }
 
 /** Everything the team board shows: who is free, who is on a call, who is offline, and how many callers wait */

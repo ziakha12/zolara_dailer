@@ -1,6 +1,7 @@
 import { ObjectId } from "mongodb";
 import { numbers } from "./db";
 import { currentUser, type User } from "./auth";
+import { UserError } from "./errors";
 
 /** Agent API routes: login check + JSON errors */
 export function agentRoute(fn: (user: User, req: Request) => Promise<unknown>) {
@@ -17,7 +18,7 @@ export function agentRoute(fn: (user: User, req: Request) => Promise<unknown>) {
   };
 }
 
-export class UserError extends Error {}
+export { UserError };
 
 /** "+1 (555) 123-4567" -> "+15551234567". The country code is required. */
 export function e164(input: unknown) {

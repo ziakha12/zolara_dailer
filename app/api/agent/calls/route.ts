@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ObjectId } from "mongodb";
 import { agentRoute, e164, ownNumber } from "@/lib/api";
-import { calls } from "@/lib/db";
+import { calls, userNames } from "@/lib/db";
 
 /** Before dialing: check the number and create the call record */
 export const POST = agentRoute(async (user, req) => {
@@ -17,11 +17,24 @@ export const POST = agentRoute(async (user, req) => {
   return { id, from, to };
 });
 
-export const GET = agentRoute(async (user) => ({
-  calls: await calls()
-    .find({ $or: [{ agentId: new ObjectId(user.id) }, { ringedAgentIds: new ObjectId(user.id), direction: "inbound" }] }, { projection: { direction: 1, fromNumber: 1, toNumber: 1, status: 1, startedAt: 1 } })
-    .sort({ startedAt: -1 }).limit(15).toArray(),
-}));
+export const GET = agentRoute(async (user) => {
+  const me = new ObjectId(user.id);
+  const [rows, names] = await Promise.all([
+    calls()
+      .find({ $or: [{ agentId: me }, { "transfers.from": me }, { ringedAgentIds: me, direction: "inbound" }] }, { projection: { direction: 1, fromNumber: 1, toNumber: 1, status: 1, startedAt: 1, agentId: 1, transfers: 1 } })
+      .sort({ startedAt: -1 }).limit(15).toArray(),
+    userNames(),
+  ]);
+  return {
+    calls: rows.map(({ transfers, agentId, ...c }) => {
+      const t = transfers ?? [];
+      const sent = t.find((x) => String(x.from) === user.id);
+      const got = t.find((x) => String(x.to) === user.id);
+      const note = sent ? `Transferred to ${names.get(String(sent.to)) ?? "a colleague"}` : got ? `Transferred from ${names.get(String(got.from)) ?? "a colleague"}` : null;
+      return { ...c, note };
+    }),
+  };
+});
 
 /** A call that failed before reaching Telnyx */
 export const PATCH = agentRoute(async (user, req) => {

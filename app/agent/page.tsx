@@ -30,6 +30,7 @@ export default function RecentCalls() {
               <span className="font-medium">{other}</span>
               <span className="text-xs text-muted">{c.direction} · {new Date(c.startedAt).toLocaleString()}</span>
               <Badge value={c.status} />
+              {c.note && <span className="rounded-full bg-warn/30 px-2 py-0.5 text-xs font-semibold text-fg ring-1 ring-warn/50">{c.note}</span>}
               <span className="ml-auto flex gap-2">
                 <Link href={`/agent/messages?to=${encodeURIComponent(other)}`} className={ghost} aria-label={`Message ${other}`}>
                   <ChatIcon className="h-4 w-4" />Message

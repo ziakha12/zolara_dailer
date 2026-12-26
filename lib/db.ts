@@ -19,6 +19,16 @@ export type CallDoc = {
   /** queue: set while every agent was busy and the caller is waiting on hold */
   declinedBy?: ObjectId[]; queuedAt?: Date | null; callerAnswered?: boolean; retryAt?: Date | null; callSessionId: string | null;
   status: string; hangupCause: string | null; startedAt: Date; answeredAt: Date | null; endedAt: Date | null; durationSeconds: number;
+  /** call transfer: the agent on the call hands it to a colleague. The caller stays connected to the first agent until the colleague answers. */
+  transfer?: TransferDoc | null;
+  transfers?: { from: ObjectId; to: ObjectId; at: Date }[];
+};
+export type TransferDoc = {
+  fromAgentId: ObjectId; toAgentId: ObjectId; sipUsername: string; state: "ringing" | "done" | "failed";
+  startedAt: Date; legId: string | null; sipLegId: string | null;
+  fromLegs: string[];            // the first agent's legs: when they end after a successful transfer, that is not the end of the call
+  fromGone?: boolean;            // the first agent hung up while the colleague was still ringing
+  reason?: string | null; failedAt?: Date | null;
 };
 export type RecordingDoc = {
   _id: ObjectId; callId: string; telnyxRecordingId: string; sourceUrl: string | null; durationSeconds: number;

@@ -32,6 +32,13 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [dialing, setDialing] = useState(false);
   const [showKeys, setShowKeys] = useState(false);
   const [sent, setSent] = useState("");
+  // call transfer
+  type Colleague = { id: string; name: string; status: "free" | "busy" | "offline" };
+  const [xferOpen, setXferOpen] = useState(false);
+  const [colleagues, setColleagues] = useState<Colleague[]>([]);
+  const [xfer, setXfer] = useState<{ state: string; to: string } | null>(null);
+  const [xferMsg, setXferMsg] = useState("");
+  const [xferFrom, setXferFrom] = useState(""); // set on the colleague's screen: who sent them this call
   const path = usePathname();
   const press = useLongPress();
   const audio = useRef<AudioContext | null>(null);
@@ -54,13 +61,24 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     clearCall();
     api("/api/agent/calls/decline", "POST", { callId }).catch(() => {});
   };
+  async function openTransfer() {
+    setXferMsg("");
+    setXferOpen((v) => !v);
+    try { setColleagues((await api("/api/agent/calls/transfer")).colleagues); } catch (e: any) { setXferMsg(e.message); }
+  }
+  async function startTransfer(c: Colleague) {
+    setXferMsg("");
+    try { await api("/api/agent/calls/transfer", "POST", { toAgentId: c.id }); setXfer({ state: "ringing", to: c.name }); setXferOpen(false); }
+    catch (e: any) { setXferMsg(e.message); }
+  }
+  const cancelTransfer = () => api("/api/agent/calls/transfer", "DELETE").catch(() => {});
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
 
   const dismissed = useRef<Set<string>>(new Set()); // calls that were rejected or ended: late events for them are ignored
   const clearCall = () => {
     call.current = null;
     callRow.current = null;
-    setState(""); setIncoming(false); setPeer(""); setMuted(false); setHeld(false); setSeconds(0); setShowKeys(false); setSent("");
+    setState(""); setIncoming(false); setPeer(""); setMuted(false); setHeld(false); setSeconds(0); setShowKeys(false); setSent(""); setXferOpen(false); setXfer(null); setXferMsg(""); setXferFrom("");
     window.dispatchEvent(new Event("calls-changed"));
   };
 
@@ -116,6 +134,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         if (isIncoming) {
           const header = x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-caller")?.value;
           setPeer(header || x.options?.remoteCallerNumber || "Unknown");
+          setXferFrom(x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-transfer")?.value || "");
         }
       });
       client.current = c;
@@ -206,6 +225,21 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     const t = setInterval(() => setSeconds((s) => s + 1), 1000);
     return () => clearInterval(t);
   }, [state]);
+
+  // while a transfer is ringing, watch how it goes. When the colleague answers, Telnyx ends this agent's call by itself.
+  useEffect(() => {
+    if (!xfer || xfer.state !== "ringing") return;
+    const t = setInterval(async () => {
+      try {
+        const r = await api("/api/agent/calls/transfer");
+        if (r.transfer?.state === "failed") {
+          setXferMsg(r.transfer.reason === "cancelled" ? "" : `${r.transfer.to} did not take the call. You are still connected.`);
+          setXfer(null);
+        } else if (!r.transfer && !r.onCall) setXfer(null);
+      } catch { /* try again */ }
+    }, 1500);
+    return () => clearInterval(t);
+  }, [xfer]);
 
   // incoming call: ringtone (a soft chime, /ring.mp3), vibration and a flashing tab title
   useEffect(() => {
@@ -387,6 +421,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
             <span className="mx-auto flex h-16 w-16 animate-pulse items-center justify-center rounded-full bg-ok text-ok-fg ring-8 ring-ok/40"><PhoneIcon className="h-7 w-7" /></span>
             <p className="mt-4 text-xs font-semibold uppercase tracking-widest text-muted">Incoming call</p>
             <p className="mt-1 break-all text-3xl font-bold tracking-tight">{peer}</p>
+            {xferFrom && <p className="mt-2 text-sm font-medium text-muted">Transferred by {xferFrom}</p>}
             <div className="mt-6 grid grid-cols-2 gap-3">
               <button aria-label="Reject" onClick={rejectIncoming} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-red-600 py-3 font-semibold text-white shadow-sm transition hover:bg-red-700 active:scale-95`}>
                 <PhoneIcon className="h-5 w-5 rotate-[135deg]" />Reject
@@ -399,6 +434,30 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         </div>
       ) : state ? (
         <>
+          {xfer && (
+            <div className="flex items-center justify-between gap-3 rounded-2xl bg-warn/20 px-4 py-3 text-sm text-fg">
+              <span className="font-medium">Ringing {xfer.to}…</span>
+              <button onClick={() => { cancelTransfer(); setXfer(null); }} className="rounded-full bg-surface px-3 py-1 text-xs font-semibold">Cancel</button>
+            </div>
+          )}
+          {xferMsg && <p role="status" className="rounded-2xl bg-bad/15 px-4 py-2 text-center text-sm text-fg">{xferMsg}</p>}
+          {xferOpen && inCall && !xfer && (
+            <div className="rounded-2xl border border-line bg-surface-2 p-3">
+              <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-muted">Transfer to</p>
+              <ul className="flex max-h-56 flex-col gap-1.5 overflow-y-auto">
+                {colleagues.map((c) => (
+                  <li key={c.id}>
+                    <button disabled={c.status !== "free"} onClick={() => startTransfer(c)} className="flex w-full items-center gap-3 rounded-xl bg-surface px-3 py-2.5 text-left text-sm disabled:opacity-50">
+                      <i className={`h-2 w-2 rounded-full ${c.status === "free" ? "bg-ok" : c.status === "busy" ? "bg-bad" : "bg-faint"}`} />
+                      <span className="min-w-0 flex-1 truncate font-medium">{c.name}</span>
+                      <span className="text-xs text-muted">{c.status === "free" ? "Free" : c.status === "busy" ? "On a call" : "Offline"}</span>
+                    </button>
+                  </li>
+                ))}
+                {!colleagues.length && <li className="py-2 text-center text-sm text-faint">No colleagues yet</li>}
+              </ul>
+            </div>
+          )}
           <div className="flex justify-center gap-5">
             <button aria-pressed={muted} onClick={() => { muted ? call.current?.unmuteAudio() : call.current?.muteAudio(); setMuted(!muted); }} className={toggle(muted)}>
               <MicIcon off={muted} className="h-5 w-5" />Mute
@@ -408,6 +467,9 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
             </button>
             <button aria-pressed={held} disabled={!inCall} onClick={() => { held ? call.current?.unhold() : call.current?.hold(); setHeld(!held); }} className={`${toggle(held)} disabled:opacity-40`}>
               <PauseIcon className="h-5 w-5" />Hold
+            </button>
+            <button aria-pressed={xferOpen || !!xfer} disabled={!inCall || !!xfer} onClick={openTransfer} className={`${toggle(xferOpen || !!xfer)} disabled:opacity-40`}>
+              <PhoneIcon className="h-5 w-5" />Transfer
             </button>
           </div>
           <div className="flex justify-center">
