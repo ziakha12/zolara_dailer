@@ -2,6 +2,8 @@ import Link from "next/link";
 import { ArrowInIcon, ArrowOutIcon, CheckCircleIcon, ClockIcon, PhoneIcon } from "@/components/Icons";
 import TeamStatus from "@/components/TeamStatus";
 import { BarChart, Donut, Kpi, Leaderboard, Mini, Panel } from "@/components/dashboard";
+import DispositionStats from "@/components/DispositionStats";
+import { dispositionBreakdown } from "@/lib/dispositions";
 import { Avatar, Badge, FilterBar, SectionTitle, Table, Title } from "@/components/ui";
 import { requireRole } from "@/lib/auth";
 import { agentList, calls, messages, users } from "@/lib/db";
@@ -37,7 +39,7 @@ export default async function Stats({ searchParams }: { searchParams: Promise<SP
   const f = parseFilters(await searchParams);
   const filter = match(f, "startedAt");
   const format = f.group === "day" ? "%Y-%m-%d" : "%Y-%m";
-  const [agents, totals, byAgent, byPeriod, smsRows, recent, live] = await Promise.all([
+  const [agents, totals, byAgent, byPeriod, smsRows, recent, live, outcomes] = await Promise.all([
     agentList(),
     group(filter, null),
     group(filter, "$agentId"),
@@ -48,6 +50,7 @@ export default async function Stats({ searchParams }: { searchParams: Promise<SP
     ]).toArray(),
     calls().find(filter).sort({ startedAt: -1 }).limit(8).toArray(),
     users().find({ role: "agent", active: true }, { projection: { name: 1, presence: 1 } }).sort({ name: 1 }).toArray(),
+    dispositionBreakdown(filter),
   ]);
   const total = totals[0] ?? ZERO;
   const periods = byPeriod.map((p) => ({ ...p, period: String(p._id) })).sort((a, b) => b.period.localeCompare(a.period));
@@ -129,6 +132,10 @@ export default async function Stats({ searchParams }: { searchParams: Promise<SP
             {!recent.length && <li className="py-6 text-center text-sm text-faint">No calls yet</li>}
           </ul>
         </Panel>
+      </div>
+
+      <div className="mt-4">
+        <Panel title="Call outcomes chosen by agents" note="How answered calls ended"><DispositionStats rows={outcomes.rows} without={outcomes.without} /></Panel>
       </div>
 
       <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">

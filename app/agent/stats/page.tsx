@@ -1,7 +1,9 @@
 import { ArrowInIcon, CheckCircleIcon, ClockIcon, PhoneIcon } from "@/components/Icons";
 import { BarChart, Donut, Kpi, Mini, Panel } from "@/components/dashboard";
 import { Badge, FilterBar, Table, Title } from "@/components/ui";
+import DispositionStats from "@/components/DispositionStats";
 import Flash from "@/components/Flash";
+import { dispositionBreakdown } from "@/lib/dispositions";
 import Sessions from "@/components/Sessions";
 import { requireRole } from "@/lib/auth";
 import { logOutMyDevice } from "../actions";
@@ -28,11 +30,12 @@ export default async function MyStats({ searchParams }: { searchParams: Promise<
   };
   type M = { total: number; outbound: number; inbound: number; answered: number; unanswered: number; missed: number; talk: number; average: number | null };
   const group = (by: unknown) => calls().aggregate<M & { _id: unknown }>([{ $match: filter }, { $group: { _id: by, ...metrics } }]).toArray();
-  const [totals, byPeriod, sms, recent, logins] = await Promise.all([
+  const [totals, byPeriod, sms, recent, logins, outcomes] = await Promise.all([
     group(null), group({ $dateToString: { format, date: "$startedAt", timezone: TZ } }),
     messages().aggregate<{ _id: string; n: number }>([{ $match: { $and: [match({ ...f, direction: "" }, "createdAt"), { agentId: me }] } }, { $group: { _id: "$direction", n: { $sum: 1 } } }]).toArray(),
     calls().find(filter).sort({ startedAt: -1 }).limit(10).toArray(),
     sessions().find({ userId: me }).sort({ lastSeenAt: -1 }).toArray(),
+    dispositionBreakdown(filter),
   ]);
   const t: M = totals[0] ?? { total: 0, outbound: 0, inbound: 0, answered: 0, unanswered: 0, missed: 0, talk: 0, average: 0 };
   const periods = byPeriod.map((p) => ({ ...p, period: String(p._id) })).sort((a, b) => a.period.localeCompare(b.period));
@@ -64,6 +67,10 @@ export default async function MyStats({ searchParams }: { searchParams: Promise<
           ]} />
         </Panel>
       </div>
+      <div className="mt-4">
+        <Panel title="My call outcomes" note="What I chose after my calls"><DispositionStats rows={outcomes.rows} without={outcomes.without} /></Panel>
+      </div>
+
       <div className="mt-4 grid grid-cols-2 gap-3 md:grid-cols-4">
         <Mini label="Outbound calls" value={t.outbound} /><Mini label="Inbound calls" value={t.inbound} />
         <Mini label="SMS sent" value={smsSent} /><Mini label="SMS received" value={smsGot} />

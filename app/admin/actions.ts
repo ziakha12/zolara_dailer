@@ -3,7 +3,8 @@ import { ObjectId } from "mongodb";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { hashPassword, offlineIfNoSessions, requireRole, revokeSessions } from "@/lib/auth";
-import { logActivity, numbers, oid, recordings, sessions, users } from "@/lib/db";
+import { dispositions, logActivity, numbers, oid, recordings, sessions, users, type DispositionKind } from "@/lib/db";
+import { allDispositions } from "@/lib/dispositions";
 import { env, telnyx } from "@/lib/telnyx";
 import { saveRecordingAudio } from "@/lib/recordings";
 
@@ -202,4 +203,57 @@ export async function connectAllNumbers() {
   await logActivity(admin.id, "numbers_connected", `${ok}/${list.length}`);
   if (problems.length) fail(path, `${ok} of ${list.length} numbers connected. Problems: ${problems.slice(0, 3).join(" | ")}`);
   done(path, `All ${ok} numbers now ring the dialer`);
+}
+
+
+// ---- call dispositions (outcomes the agents choose after a call) ----
+const DISP = "/admin/dispositions";
+const kindOf = (v: unknown): DispositionKind => (v === "positive" || v === "negative" ? v : "neutral");
+const cleanName = (v: unknown) => String(v ?? "").trim().replace(/\s+/g, " ");
+
+export async function addDisposition(form: FormData) {
+  const admin = await requireRole("admin");
+  const name = cleanName(form.get("name"));
+  if (name.length < 2 || name.length > 40) fail(DISP, "The name must be 2 to 40 characters");
+  const all = await allDispositions();
+  if (all.some((d) => d.name.toLowerCase() === name.toLowerCase())) fail(DISP, "There is already an outcome with this name");
+  await dispositions().insertOne({ _id: new ObjectId(), name, kind: kindOf(form.get("kind")), active: true, system: false, order: Math.max(-1, ...all.map((d) => d.order)) + 1, createdAt: new Date() });
+  await logActivity(admin.id, "disposition.add", name);
+  done(DISP, `Added "${name}"`);
+}
+
+export async function updateDisposition(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  const name = cleanName(form.get("name"));
+  if (!id) return fail(DISP, "Outcome not found");
+  if (name.length < 2 || name.length > 40) fail(DISP, "The name must be 2 to 40 characters");
+  const clash = await dispositions().findOne({ _id: { $ne: id }, name: { $regex: `^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, $options: "i" } });
+  if (clash) fail(DISP, "There is already an outcome with this name");
+  await dispositions().updateOne({ _id: id }, { $set: { name, kind: kindOf(form.get("kind")) } });
+  await logActivity(admin.id, "disposition.update", name);
+  done(DISP, "Saved");
+}
+
+export async function toggleDisposition(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  if (!id) return fail(DISP, "Outcome not found");
+  const d = await dispositions().findOne({ _id: id });
+  if (!d) return fail(DISP, "Outcome not found");
+  await dispositions().updateOne({ _id: id }, { $set: { active: !d.active } });
+  await logActivity(admin.id, d.active ? "disposition.hide" : "disposition.show", d.name);
+  done(DISP, d.active ? `"${d.name}" is hidden from agents` : `"${d.name}" is available again`);
+}
+
+/** Only outcomes the admin added can be deleted; the built-in ones can be hidden. Old calls keep their label either way. */
+export async function deleteDisposition(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  const d = id ? await dispositions().findOne({ _id: id }) : null;
+  if (!d) return fail(DISP, "Outcome not found");
+  if (d.system) fail(DISP, "Built-in outcomes cannot be deleted. Hide it instead.");
+  await dispositions().deleteOne({ _id: d._id });
+  await logActivity(admin.id, "disposition.delete", d.name);
+  done(DISP, `Deleted "${d.name}"`);
 }

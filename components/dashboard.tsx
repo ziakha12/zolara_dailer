@@ -1,4 +1,3 @@
-/** Server-rendered dashboard pieces. Charts are plain SVG: no chart library needed. */
 import { card } from "./ui";
 
 export function Kpi({ label, value, hint, icon, tone = "accent" }: {

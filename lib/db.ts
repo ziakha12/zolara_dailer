@@ -22,7 +22,13 @@ export type CallDoc = {
   /** call transfer: the agent on the call hands it to a colleague. The caller stays connected to the first agent until the colleague answers. */
   transfer?: TransferDoc | null;
   transfers?: { from: ObjectId; to: ObjectId; at: Date }[];
+  /** how the call ended, chosen by the agent after the call (name and kind are copied so old calls keep their label when the list changes) */
+  disposition?: CallDisposition | null;
+  dispositionSkipped?: boolean;
 };
+export type DispositionKind = "positive" | "neutral" | "negative";
+export type CallDisposition = { id: ObjectId | null; name: string; kind: DispositionKind | "custom"; note: string; custom: boolean; by: ObjectId; at: Date };
+export type DispositionDoc = { _id: ObjectId; name: string; kind: DispositionKind; active: boolean; system: boolean; order: number; createdAt: Date };
 export type TransferDoc = {
   fromAgentId: ObjectId; toAgentId: ObjectId; sipUsername: string; state: "ringing" | "done" | "failed";
   startedAt: Date; legId: string | null; sipLegId: string | null;
@@ -58,6 +64,7 @@ function database() {
 export const users = () => database().collection<UserDoc>("users");
 export const numbers = () => database().collection<NumberDoc>("numbers");
 export const calls = () => database().collection<CallDoc>("calls");
+export const dispositions = () => database().collection<DispositionDoc>("dispositions");
 export const recordings = () => database().collection<RecordingDoc>("recordings");
 export const messages = () => database().collection<MessageDoc>("messages");
 export const sessions = () => database().collection<SessionDoc>("sessions");

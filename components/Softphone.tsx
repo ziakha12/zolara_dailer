@@ -74,12 +74,15 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const cancelTransfer = () => api("/api/agent/calls/transfer", "DELETE").catch(() => {});
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
 
+  const wasActive = useRef(false); // an answered call: when it ends the agent is asked how it went
   const dismissed = useRef<Set<string>>(new Set()); // calls that were rejected or ended: late events for them are ignored
   const clearCall = () => {
     call.current = null;
     callRow.current = null;
     setState(""); setIncoming(false); setPeer(""); setMuted(false); setHeld(false); setSeconds(0); setShowKeys(false); setSent(""); setXferOpen(false); setXfer(null); setXferMsg(""); setXferFrom("");
     window.dispatchEvent(new Event("calls-changed"));
+    if (wasActive.current) window.dispatchEvent(new Event("wrap-up-check"));
+    wasActive.current = false;
   };
 
   const disconnect = useCallback(() => {
@@ -128,6 +131,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
           return;
         }
         call.current = x;
+        if (x.state === "active") wasActive.current = true;
         setState(x.state);
         const isIncoming = x.direction === "inbound" && x.state === "ringing";
         setIncoming(isIncoming);

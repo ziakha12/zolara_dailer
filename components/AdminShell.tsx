@@ -7,21 +7,20 @@ import {
   ChatIcon, CloseIcon, DashboardIcon, HashIcon, ListIcon, LogoutIcon, MenuIcon, PulseIcon, ShieldIcon, UsersIcon, WaveIcon,
 } from "./Icons";
 import ThemeToggle from "./ThemeToggle";
-
-import Image from "next/image";
-import Logo from '@/public/logo.png'
+import { Logo } from "./ui";
 
 const GROUPS: { title: string; items: [string, string, (p: { className?: string }) => React.ReactNode][] }[] = [
   { title: "Overview", items: [["/admin/stats", "Dashboard", DashboardIcon]] },
   { title: "Calls & messages", items: [
     ["/admin/recordings", "Recordings", WaveIcon], ["/admin/logs", "Call Logs", ListIcon], ["/admin/messages", "Messages", ChatIcon],
   ] },
-  { title: "Manage", items: [["/admin/agents", "Agents", UsersIcon], ["/admin/numbers", "Numbers", HashIcon]] },
+  { title: "Manage", items: [["/admin/agents", "Agents", UsersIcon], ["/admin/numbers", "Numbers", HashIcon], ["/admin/dispositions", "Call outcomes", ListIcon]] },
   { title: "System", items: [["/admin/activity", "Activity", PulseIcon], ["/admin/check", "Telnyx Check", ShieldIcon]] },
 ];
 
 const ALL = GROUPS.flatMap((g) => g.items);
 
+/** Admin dashboard frame: sidebar on desktop, slide-in menu on mobile, top bar with theme switch */
 export default function AdminShell({ name, children }: { name: string; children: React.ReactNode }) {
   const path = usePathname();
   const [open, setOpen] = useState(false);
@@ -30,11 +29,11 @@ export default function AdminShell({ name, children }: { name: string; children:
 
   const sidebar = (
     <div className="flex h-full flex-col gap-6 p-4">
-      <div className="flex items-center gap-3 px-2 bg-white rounded-2xl pt-1">
-       <Image src={Logo} width={100} height={100} alt="zolora_dailer"/>
+      <div className="flex items-center gap-3 px-2 pt-1">
+        <Logo />
         <div className="leading-tight">
-          <p className="font-bold dark:text-black tracking-tight">Dialer</p>
-          <p className="text-xs dark:text-black ">Admin console</p>
+          <p className="font-bold tracking-tight">Dialer</p>
+          <p className="text-xs text-muted">Admin console</p>
         </div>
         <button className="ml-auto rounded-lg p-1.5 text-muted hover:bg-surface-2 md:hidden" aria-label="Close menu" onClick={() => setOpen(false)}>
           <CloseIcon className="h-5 w-5" />
