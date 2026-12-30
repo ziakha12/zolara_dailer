@@ -39,6 +39,16 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [xfer, setXfer] = useState<{ state: string; to: string } | null>(null);
   const [xferMsg, setXferMsg] = useState("");
   const [xferFrom, setXferFrom] = useState(""); // set on the colleague's screen: who sent them this call
+  // call waiting: a second call while on one. "other" is the line on hold, "waiting" is a second call that is ringing.
+  type Line = { peer: string; rowId: string | null; inbound: boolean; since: number | null };
+  const other = useRef<any>(null);
+  const waiting = useRef<any>(null);
+  const lines = useRef<Map<string, Line>>(new Map());
+  const [otherLine, setOtherLine] = useState<Line | null>(null);
+  const [waitLine, setWaitLine] = useState<{ peer: string; from: string } | null>(null);
+  const [merged, setMerged] = useState(false);
+  const [lineMsg, setLineMsg] = useState("");
+  const [merging, setMerging] = useState(false);
   const path = usePathname();
   const press = useLongPress();
   const audio = useRef<AudioContext | null>(null);
@@ -66,9 +76,18 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     setXferOpen((v) => !v);
     try { setColleagues((await api("/api/agent/calls/transfer")).colleagues); } catch (e: any) { setXferMsg(e.message); }
   }
+  const rowIdOf = (x: any): string | null => x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value ?? null;
+  const lineOf = (x: any): Line => {
+    const known = lines.current.get(x.id);
+    if (known) return known;
+    const hdr = (n: string) => x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === n)?.value;
+    const l: Line = { peer: hdr("x-caller") || x.options?.remoteCallerNumber || x.options?.destinationNumber || "Unknown", rowId: rowIdOf(x), inbound: x.direction === "inbound", since: null };
+    lines.current.set(x.id, l);
+    return l;
+  };
   async function startTransfer(c: Colleague) {
     setXferMsg("");
-    try { await api("/api/agent/calls/transfer", "POST", { toAgentId: c.id }); setXfer({ state: "ringing", to: c.name }); setXferOpen(false); }
+    try { await api("/api/agent/calls/transfer", "POST", { toAgentId: c.id, callId: rowIdOf(call.current) }); setXfer({ state: "ringing", to: c.name }); setXferOpen(false); }
     catch (e: any) { setXferMsg(e.message); }
   }
   const cancelTransfer = () => api("/api/agent/calls/transfer", "DELETE").catch(() => {});
@@ -76,8 +95,24 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
 
   const wasActive = useRef(false); // an answered call: when it ends the agent is asked how it went
   const dismissed = useRef<Set<string>>(new Set()); // calls that were rejected or ended: late events for them are ignored
+  /** The line the agent was talking on ended while another line is on hold: that one becomes the active call */
+  const promoteOther = () => {
+    const x = other.current;
+    other.current = null; setOtherLine(null);
+    call.current = x;
+    const l = lines.current.get(x.id);
+    setPeer(l?.peer ?? ""); setHeld(false); setMuted(false); setMerged(false); setShowKeys(false); setSent(""); setXferOpen(false); setXfer(null); setXferMsg("");
+    setSeconds(l?.since ? Math.floor((Date.now() - l.since) / 1000) : 0);
+    try { x.unhold(); } catch { /* already active */ }
+    setState("active");
+    window.dispatchEvent(new Event("calls-changed"));
+    window.dispatchEvent(new Event("wrap-up-check"));
+  };
   const clearCall = () => {
+    if (call.current) lines.current.delete(call.current.id);
+    if (other.current) return promoteOther();
     call.current = null;
+    setMerged(false); setLineMsg("");
     callRow.current = null;
     setState(""); setIncoming(false); setPeer(""); setMuted(false); setHeld(false); setSeconds(0); setShowKeys(false); setSent(""); setXferOpen(false); setXfer(null); setXferMsg(""); setXferFrom("");
     window.dispatchEvent(new Event("calls-changed"));
@@ -88,7 +123,8 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const disconnect = useCallback(() => {
     client.current?.disconnect();
     client.current = null;
-    call.current = null;
+    call.current = null; other.current = null; waiting.current = null; lines.current.clear();
+    setOtherLine(null); setWaitLine(null); setMerged(false);
     setStatus("offline"); setState(""); setIncoming(false);
     heartbeat("offline");
   }, []);
@@ -122,22 +158,35 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         const x = n.call;
         if (dismissed.current.has(x.id)) { try { if (!END.includes(x.state)) x.hangup(); } catch { /* ignore */ } return; }
         if (END.includes(x.state)) dismissed.current.add(x.id);
-        if (call.current && call.current.id !== x.id) {
-          if (x.state === "ringing" && x.direction === "inbound") { dismissed.current.add(x.id); x.hangup(); api("/api/agent/calls/decline", "POST", {}).catch(() => {}); } // already on a call
+        const isFg = call.current?.id === x.id, isOther = other.current?.id === x.id, isWait = waiting.current?.id === x.id;
+        if (END.includes(x.state)) {
+          if (isWait) { waiting.current = null; setWaitLine(null); lines.current.delete(x.id); }
+          else if (isOther) {
+            // the caller on hold hung up, or this line was dropped by a merge
+            other.current = null; setOtherLine(null); lines.current.delete(x.id);
+            window.dispatchEvent(new Event("calls-changed")); window.dispatchEvent(new Event("wrap-up-check"));
+          } else if (isFg) clearCall();
           return;
         }
-        if (END.includes(x.state)) {
-          if (call.current) clearCall();
+        if (call.current && !isFg) {
+          if (isOther || isWait) return; // state changes of the lines in the background
+          if (x.state === "ringing" && x.direction === "inbound") {
+            // call waiting: only while the agent is talking on exactly one call
+            if ((call.current.state === "active" || call.current.state === "held") && !other.current && !waiting.current) {
+              waiting.current = x;
+              const l = lineOf(x);
+              setWaitLine({ peer: l.peer, from: x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-transfer")?.value || "" });
+            } else { dismissed.current.add(x.id); x.hangup(); api("/api/agent/calls/decline", "POST", { callId: rowIdOf(x) }).catch(() => {}); }
+          }
           return;
         }
         call.current = x;
-        if (x.state === "active") wasActive.current = true;
+        if (x.state === "active") { wasActive.current = true; const l = lineOf(x); if (!l.since) { l.since = Date.now(); setSeconds(0); } }
         setState(x.state);
         const isIncoming = x.direction === "inbound" && x.state === "ringing";
         setIncoming(isIncoming);
         if (isIncoming) {
-          const header = x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-caller")?.value;
-          setPeer(header || x.options?.remoteCallerNumber || "Unknown");
+          setPeer(lineOf(x).peer);
           setXferFrom(x.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-transfer")?.value || "");
         }
       });
@@ -226,7 +275,10 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
 
   useEffect(() => {
     if (state !== "active" && state !== "held") return;
-    const t = setInterval(() => setSeconds((s) => s + 1), 1000);
+    const t = setInterval(() => {
+      const since = call.current ? lines.current.get(call.current.id)?.since : null;
+      setSeconds((s) => (since ? Math.max(0, Math.floor((Date.now() - since) / 1000)) : s + 1));
+    }, 1000);
     return () => clearInterval(t);
   }, [state]);
 
@@ -246,8 +298,9 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   }, [xfer]);
 
   // incoming call: ringtone (a soft chime, /ring.mp3), vibration and a flashing tab title
+  const ringing = incoming || !!waitLine;
   useEffect(() => {
-    if (!incoming) return;
+    if (!ringing) return;
     const title = document.title;
     let flash = false, stopped = false, source: AudioBufferSourceNode | null = null;
     const ctx = audio.current;
@@ -267,12 +320,13 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     buzz();
     const t1 = setInterval(buzz, 2000), t2 = setInterval(blink, 700);
     return () => { stopped = true; try { source?.stop(); } catch { /* already stopped */ } clearInterval(t1); clearInterval(t2); document.title = title; navigator.vibrate?.(0); };
-  }, [incoming]);
+  }, [ringing]);
 
   // Notification with Accept / Reject buttons, so a call is noticed (and can be answered) from another tab, app or a minimized browser.
   // Only shown when this tab is not in front: otherwise the dialog in the page is enough.
   useEffect(() => {
-    if (!incoming || !peer || typeof Notification === "undefined" || Notification.permission !== "granted" || !("serviceWorker" in navigator)) return;
+    const ringPeer = incoming ? peer : waitLine?.peer;
+    if (!ringing || !ringPeer || typeof Notification === "undefined" || Notification.permission !== "granted" || !("serviceWorker" in navigator)) return;
     if (document.visibilityState === "visible" && document.hasFocus()) return;
     let gone = false;
     navigator.serviceWorker.ready.then(async (reg) => {
@@ -280,7 +334,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
       const open = await reg.getNotifications({ tag: "call" });
       if (open.some((n) => n.data?.kind === "incoming")) return; // the push message already showed it
       await reg.showNotification("Incoming call", {
-        body: peer, tag: "call", requireInteraction: true, data: { kind: "incoming", url: "/agent" },
+        body: ringPeer, tag: "call", requireInteraction: true, data: { kind: "incoming", url: "/agent" },
         actions: [{ action: "accept", title: "Accept" }, { action: "reject", title: "Reject" }],
       } as NotificationOptions);
     }).catch(() => { /* some browsers do not allow this */ });
@@ -291,13 +345,14 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         .then((list) => list.filter((n) => n.data?.kind === "incoming").forEach((n) => n.close()))
         .catch(() => {});
     };
-  }, [incoming, peer]);
+  }, [ringing, incoming, peer, waitLine]);
 
   // the Accept / Reject buttons of the notification are handled by the service worker, which tells this page
   useEffect(() => {
     if (!("serviceWorker" in navigator)) return;
     const onMessage = (e: MessageEvent) => {
       if (e.data?.type !== "call-action") return;
+      if (waiting.current) { if (e.data.action === "accept") act.current.holdAccept(); else if (e.data.action === "reject") act.current.declineWaiting(); return; }
       const x = call.current;
       if (!x || x.direction !== "inbound" || x.state !== "ringing") return;
       if (e.data.action === "accept") x.answer(); else if (e.data.action === "reject") rejectIncoming();
@@ -357,6 +412,50 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     } else setTo((v) => v + k);
   }
 
+  /** Call waiting: put the current call on hold and answer the second one */
+  function holdAccept() {
+    const x = waiting.current, cur = call.current;
+    if (!x || !cur) return;
+    try { if (cur.state !== "held") cur.hold(); } catch { /* ignore */ }
+    other.current = cur; setOtherLine(lines.current.get(cur.id) ?? null);
+    waiting.current = null; setWaitLine(null);
+    call.current = x; const l = lineOf(x); l.since = Date.now();
+    setPeer(l.peer); setHeld(false); setMuted(false); setMerged(false); setShowKeys(false); setSent(""); setXferOpen(false); setXfer(null); setXferMsg(""); setSeconds(0); setLineMsg("");
+    setState("active"); wasActive.current = true;
+    x.answer();
+  }
+  function declineWaiting() {
+    const x = waiting.current;
+    if (!x) return;
+    dismissed.current.add(x.id);
+    waiting.current = null; setWaitLine(null);
+    try { x.hangup(); } catch { /* already over */ }
+    api("/api/agent/calls/decline", "POST", { callId: rowIdOf(x) }).catch(() => {});
+  }
+  /** Switch lines: the call on hold becomes the active one */
+  function swap() {
+    const a = call.current, b = other.current;
+    if (!a || !b) return;
+    try { if (a.state !== "held") a.hold(); b.unhold(); } catch { /* ignore */ }
+    call.current = b; other.current = a;
+    const lb = lines.current.get(b.id), la = lines.current.get(a.id) ?? null;
+    setOtherLine(la); setPeer(lb?.peer ?? ""); setHeld(false); setMuted(false); setShowKeys(false); setSent(""); setXferOpen(false);
+    setSeconds(lb?.since ? Math.floor((Date.now() - lb.since) / 1000) : 0); setState("active"); setLineMsg("");
+  }
+  /** Put the two callers and the agent into one conference */
+  async function mergeLines() {
+    const a = call.current;
+    if (!a || !other.current || merging) return;
+    setMerging(true); setLineMsg("");
+    try {
+      if (a.state === "held") { a.unhold(); setHeld(false); }
+      await api("/api/agent/calls/merge", "POST", { callId: rowIdOf(a) });
+      setMerged(true);
+      setPeer((v) => `${v} + ${lines.current.get(other.current?.id)?.peer ?? otherLine?.peer ?? ""}`);
+    } catch (e: any) { setLineMsg(e.message); } finally { setMerging(false); }
+  }
+  const act = useRef({ holdAccept, declineWaiting });
+  act.current = { holdAccept, declineWaiting };
   const dialRef = useRef(dial);
   dialRef.current = dial;
   const erase = () => setTo((v) => v.slice(0, -1));
@@ -419,6 +518,25 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         <Dialpad onKey={onKey} onPlus={state ? undefined : () => setTo((v) => (v ? v : "+"))} />
       )}
 
+      {waitLine && !incoming && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
+          <div role="alertdialog" aria-modal="true" aria-label="Second incoming call" className="w-full max-w-sm rounded-3xl border border-line bg-surface p-6 text-center text-fg shadow-2xl">
+            <span className="mx-auto flex h-16 w-16 animate-pulse items-center justify-center rounded-full bg-ok text-ok-fg ring-8 ring-ok/40"><PhoneIcon className="h-7 w-7" /></span>
+            <p className="mt-4 text-xs font-semibold uppercase tracking-widest text-muted">Another call is waiting</p>
+            <p className="mt-1 break-all text-3xl font-bold tracking-tight">{waitLine.peer}</p>
+            {waitLine.from && <p className="mt-2 text-sm font-medium text-muted">Transferred by {waitLine.from}</p>}
+            <p className="mt-2 text-sm text-muted">You are on a call with {peer}</p>
+            <div className="mt-6 grid grid-cols-2 gap-3">
+              <button aria-label="Decline" onClick={declineWaiting} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-red-600 py-3 font-semibold text-white shadow-sm transition hover:bg-red-700 active:scale-95`}>
+                <PhoneIcon className="h-5 w-5 rotate-[135deg]" />Decline
+              </button>
+              <button aria-label="Hold and accept" onClick={holdAccept} className={`${touch} inline-flex items-center justify-center gap-2 rounded-2xl bg-green-600 px-2 py-3 font-semibold text-white shadow-sm transition hover:bg-green-700 active:scale-95`}>
+                <PauseIcon className="h-5 w-5" />Hold &amp; Accept
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {incoming ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
           <div role="alertdialog" aria-modal="true" aria-label="Incoming call" className="w-full max-w-sm rounded-3xl border border-line bg-surface p-6 text-center text-fg shadow-2xl">
@@ -438,6 +556,16 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
         </div>
       ) : state ? (
         <>
+          {otherLine && !merged && (
+            <div role="group" aria-label="Line on hold" className="flex items-center gap-2 rounded-2xl border border-line bg-surface-2 px-3 py-2.5 text-sm">
+              <span className="rounded-full bg-warn/20 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider">On hold</span>
+              <span className="min-w-0 flex-1 truncate font-medium">{otherLine.peer}</span>
+              <button onClick={swap} className="rounded-full bg-accent px-3 py-1 text-xs font-semibold text-white">Switch</button>
+              <button aria-label="End held call" onClick={() => other.current?.hangup()} className="rounded-full bg-surface px-3 py-1 text-xs font-semibold text-bad-fg">End</button>
+            </div>
+          )}
+          {merged && <p role="status" className="rounded-2xl bg-ok/15 px-4 py-2 text-center text-sm font-medium text-fg">Conference: both callers are on this call</p>}
+          {lineMsg && <p role="status" className="rounded-2xl bg-bad/15 px-4 py-2 text-center text-sm text-fg">{lineMsg}</p>}
           {xfer && (
             <div className="flex items-center justify-between gap-3 rounded-2xl bg-warn/20 px-4 py-3 text-sm text-fg">
               <span className="font-medium">Ringing {xfer.to}…</span>
@@ -472,9 +600,14 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
             <button aria-pressed={held} disabled={!inCall} onClick={() => { held ? call.current?.unhold() : call.current?.hold(); setHeld(!held); }} className={`${toggle(held)} disabled:opacity-40`}>
               <PauseIcon className="h-5 w-5" />Hold
             </button>
-            <button aria-pressed={xferOpen || !!xfer} disabled={!inCall || !!xfer} onClick={openTransfer} className={`${toggle(xferOpen || !!xfer)} disabled:opacity-40`}>
+            <button aria-pressed={xferOpen || !!xfer} disabled={!inCall || !!xfer || merged} onClick={openTransfer} className={`${toggle(xferOpen || !!xfer)} disabled:opacity-40`}>
               <PhoneIcon className="h-5 w-5" />Transfer
             </button>
+            {otherLine && !merged && (
+              <button aria-label="Merge calls" disabled={!inCall || merging || !otherLine.inbound || !(lines.current.get(call.current?.id)?.inbound)} onClick={mergeLines} className={`${toggle(false)} disabled:opacity-40`}>
+                <GridIcon className="h-5 w-5" />Merge
+              </button>
+            )}
           </div>
           <div className="flex justify-center">
             <button aria-label="Hang up" onClick={() => call.current?.hangup()} className={`${round} bg-red-600`}><PhoneIcon className="h-8 w-8 rotate-[135deg]" /></button>

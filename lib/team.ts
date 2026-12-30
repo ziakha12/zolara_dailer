@@ -10,8 +10,20 @@ export async function busyMap() {
     agentId: { $ne: null }, endedAt: null,
     $or: [{ status: "answered", startedAt: { $gt: recent(3 * 3600_000) } }, { status: { $in: ["dialing", "initiating"] }, startedAt: { $gt: recent(120_000) } }],
   }).project<{ agentId: ObjectId; direction: string; startedAt: Date; answeredAt: Date | null }>({ agentId: 1, direction: 1, startedAt: 1, answeredAt: 1 }).toArray();
-  return new Map(rows.map((r) => [String(r.agentId), { direction: r.direction, since: r.answeredAt ?? r.startedAt }]));
+  const map = new Map<string, { direction: string; since: Date; lines: number }>();
+  for (const r of rows) {
+    const id = String(r.agentId);
+    const since = r.answeredAt ?? r.startedAt;
+    const old = map.get(id);
+    // lines = how many calls the agent is on right now (call waiting allows 2)
+    map.set(id, { direction: r.direction, since: old && old.since < since ? old.since : since, lines: (old?.lines ?? 0) + 1 });
+  }
+  return map;
 }
+
+/** Call waiting: an agent who is already on one call may be offered a second one. CALL_WAITING=0 turns it off. */
+export const callWaitingOn = () => process.env.CALL_WAITING !== "0";
+export const MAX_LINES = 2;
 
 /** Agents being rung for a queued call right now, so that the same agent is not offered two calls at once */
 export async function reservedAgentIds() {

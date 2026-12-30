@@ -22,6 +22,8 @@ export type CallDoc = {
   /** call transfer: the agent on the call hands it to a colleague. The caller stays connected to the first agent until the colleague answers. */
   transfer?: TransferDoc | null;
   transfers?: { from: ObjectId; to: ObjectId; at: Date }[];
+  /** call waiting + merge: two incoming calls of one agent were put into one conference. "keep" owns the agent's browser leg. */
+  merge?: { partnerCallId: string; role: "keep" | "dropped"; state: "merging" | "done" | "failed"; conferenceId?: string | null; at: Date } | null;
   /** how the call ended, chosen by the agent after the call (name and kind are copied so old calls keep their label when the list changes) */
   disposition?: CallDisposition | null;
   dispositionSkipped?: boolean;

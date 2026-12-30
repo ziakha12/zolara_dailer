@@ -3,7 +3,7 @@ import { ObjectId } from "mongodb";
 import { calls, messages, numbers, recordings, users, type CallDoc, type RingEntry } from "./db";
 import { UserError } from "./errors";
 import { isOnline } from "./presence";
-import { busyMap, reservedAgentIds, teamStatus } from "./team";
+import { busyMap, callWaitingOn, MAX_LINES, reservedAgentIds, teamStatus } from "./team";
 import { notifyAgent } from "./push";
 import { callAction, env, hangup, telnyx } from "./telnyx";
 import { saveRecordingAudio } from "./recordings";
@@ -113,7 +113,11 @@ async function inboundNew(p: any) {
   const snoozed = new Set(recent.flatMap((c) => (c.declinedBy ?? []).map(String)));
   const online = everyone.filter((a) => !snoozed.has(String(a._id)));
   const allSnoozed = everyone.length > 0 && !online.length;
-  const agents = online.filter((a) => !busy.has(String(a._id)) && !reserved.has(String(a._id)));
+  const notReserved = online.filter((a) => !reserved.has(String(a._id)));
+  const freeNow = notReserved.filter((a) => !busy.has(String(a._id)));
+  // call waiting: nobody is free, so ring the agents who are on exactly one call
+  const waitingOk = notReserved.filter((a) => (busy.get(String(a._id))?.lines ?? 0) === MAX_LINES - 1);
+  const agents = freeNow.length ? freeNow : callWaitingOn() ? waitingOk : [];
   // everybody is online but busy: the caller waits in the queue instead of being turned away
   const queue = !agents.length && online.length > 0;
   const ring: RingEntry[] = agents.map((a) => ({ agentId: a._id, sipUsername: a.sipUsername!, legId: null, sipLegId: null, state: "ringing" }));
@@ -207,11 +211,18 @@ export async function tickQueue() {
   if (!waitingFor.length) return;
   const [busy, reserved] = await Promise.all([busyMap(), reservedAgentIds()]);
   const free = online.filter((a) => !busy.has(String(a._id)) && !reserved.has(String(a._id)));
+  // call waiting: agents on exactly one call can take a waiting caller when nobody is free
+  const oneLine = callWaitingOn() ? online.filter((a) => (busy.get(String(a._id))?.lines ?? 0) === MAX_LINES - 1 && !reserved.has(String(a._id))) : [];
   for (const c of waitingFor) {
     const declined = new Set((c.declinedBy ?? []).map(String));
-    const agents = free.filter((a) => !declined.has(String(a._id)));
+    let pool = free.filter((a) => !declined.has(String(a._id)));
+    if (!pool.length) pool = oneLine.filter((a) => !declined.has(String(a._id)));
+    const agents = pool;
     if (!agents.length) continue;
-    for (const a of agents) free.splice(free.indexOf(a), 1); // every free agent who did not decline rings for this caller
+    for (const a of agents) { // every agent who did not decline rings for this caller, and is not offered a second caller in the same round
+      const i = free.indexOf(a); if (i >= 0) free.splice(i, 1);
+      const j = oneLine.indexOf(a); if (j >= 0) oneLine.splice(j, 1);
+    }
     const ring: RingEntry[] = agents.map((a) => ({ agentId: a._id, sipUsername: a.sipUsername!, legId: null, sipLegId: null, state: "ringing" }));
     const call = await calls().findOneAndUpdate(
       { _id: c._id, endedAt: null, agentId: null, "ring.0": { $exists: false } }, // only one tick can take this caller
@@ -340,7 +351,7 @@ async function onAnswered(p: any, at: string) {
     // both sides are now answered: connect them, then start recording
     if (call.endedAt || !call.agentLegId) return;
     const client_state = encodeState({ callId: call._id, leg: "peer" });
-    await callAction(p.call_control_id, "bridge", { call_control_id: call.agentLegId, client_state, command_id: `bridge-${call._id}` });
+    await callAction(p.call_control_id, "bridge", { call_control_id: call.agentLegId, park_after_unbridge: "self", client_state, command_id: `bridge-${call._id}` });
     await callAction(p.call_control_id, "record_start", { format: "mp3", channels: "dual", client_state, command_id: `record-${call._id}` });
     return;
   }
@@ -382,7 +393,7 @@ async function takeCall(call: CallDoc, winner: string) {
     // a queued caller is already answered and on hold: stop the music and connect them straight away
     const client_state = encodeState({ callId: call._id, leg: "peer" });
     await callAction(call.peerLegId!, "playback_stop", {}).catch(() => {});
-    await callAction(call.peerLegId!, "bridge", { call_control_id: call.agentLegId, client_state, command_id: `bridge-${call._id}` });
+    await callAction(call.peerLegId!, "bridge", { call_control_id: call.agentLegId, park_after_unbridge: "self", client_state, command_id: `bridge-${call._id}` });
     await callAction(call.peerLegId!, "record_start", { format: "mp3", channels: "dual", client_state, command_id: `record-${call._id}` });
     return;
   }
@@ -408,6 +419,8 @@ async function onInboundHangup(p: any, found: NonNullable<Awaited<ReturnType<typ
     }
     // somebody else won: this is just their phone being stopped
     if (agent && String(call.agentId) !== agent) return;
+    // merged into a conference: this call's browser leg was dropped on purpose, the caller is still talking
+    if (call.merge?.role === "dropped") return;
   }
   const time = new Date(at);
   await calls().updateOne({ _id: call._id, endedAt: null }, [{
@@ -424,7 +437,20 @@ async function onInboundHangup(p: any, found: NonNullable<Awaited<ReturnType<typ
   // the caller hung up while it was still ringing: stop all phones. Otherwise end the other side.
   if (leg === "peer") await hangupRing(row);
   else if (row.peerLegId) await hangup(row.peerLegId);
+  // the agent left a merged conference: the other caller goes too
+  if (leg === "agent" && call.merge?.role === "keep") await endMergedPartner(call.merge.partnerCallId, time, cause);
   void tickQueue().catch(() => {}); // an agent may be free now
+}
+
+async function endMergedPartner(partnerId: string, time: Date, cause: string) {
+  const partner = await calls().findOneAndUpdate({ _id: partnerId, endedAt: null }, [{
+    $set: {
+      endedAt: time, hangupCause: { $literal: cause || null },
+      durationSeconds: { $cond: [isNull("$answeredAt"), 0, seconds(time, "$answeredAt")] },
+      status: { $cond: [isNull("$answeredAt"), "missed", "completed"] },
+    },
+  }], { returnDocument: "after" });
+  if (partner?.peerLegId) await hangup(partner.peerLegId);
 }
 
 async function onHangup(p: any, at: string) {
@@ -620,8 +646,8 @@ async function sweepTransfers() {
   for (const c of stale) await failTransfer(c, "timeout");
 }
 
-const activeCallOf = (agentId: string) =>
-  calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, status: "answered" }, { sort: { startedAt: -1 } });
+const activeCallOf = (agentId: string, callId?: string) =>
+  calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, status: "answered", ...(callId ? { _id: callId } : {}) }, { sort: { startedAt: -1 } });
 
 /** Colleagues the agent can hand the call to, and how the current transfer (if any) is going */
 export async function transferInfo(agentId: string) {
@@ -636,10 +662,10 @@ export async function transferInfo(agentId: string) {
   };
 }
 
-export async function transferCall(agentId: string, toAgentId: string) {
+export async function transferCall(agentId: string, toAgentId: string, callId?: string) {
   if (!ObjectId.isValid(toAgentId)) throw new UserError("Choose a colleague");
   if (toAgentId === agentId) throw new UserError("You cannot transfer a call to yourself");
-  const call = await activeCallOf(agentId);
+  const call = await activeCallOf(agentId, callId);
   if (!call || !call.peerLegId) throw new UserError("You are not on a call");
   if (call.transfer?.state === "ringing") throw new UserError("A transfer is already in progress");
   const target = await users().findOne({ _id: new ObjectId(toAgentId), role: "agent", active: true, sipUsername: { $nin: [null, ""] } });
@@ -682,4 +708,64 @@ export async function transferCall(agentId: string, toAgentId: string) {
 export async function cancelTransfer(agentId: string) {
   const call = await calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, "transfer.state": "ringing" });
   if (call) await failTransfer(call, "cancelled");
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Merge (conference). The agent is on two incoming calls (call waiting): put both callers and the agent in one conference.
+// The call the agent is talking on (or the older one) keeps the agent's browser leg. The other browser leg is dropped
+// and its caller is moved into the conference. Only incoming calls: they are bridged with park_after_unbridge, so a caller
+// is parked, not hung up, when it leaves the bridge.
+// ---------------------------------------------------------------------------------------------
+
+const agentLegsOf = (c: CallDoc) => {
+  const mine = c.ring?.find((e) => String(e.agentId) === String(c.agentId));
+  return [...new Set([c.agentLegId, c.sipLegId, mine?.legId, mine?.sipLegId].filter((id): id is string => !!id))];
+};
+
+async function joinConference(conferenceId: string, legId: string) {
+  let last: unknown;
+  for (let i = 0; i < 4; i++) { // the leg may need a moment to be parked after it left the bridge
+    try { await telnyx(`/conferences/${conferenceId}/actions/join`, "POST", { call_control_id: legId, command_id: `join-${legId}-${i}` }); return; }
+    catch (e) { last = e; await new Promise((r) => setTimeout(r, 500)); }
+  }
+  throw last;
+}
+
+export async function mergeCalls(agentId: string, callId?: string) {
+  const me = new ObjectId(agentId);
+  const active = await calls().find({ agentId: me, endedAt: null, status: "answered" }).sort({ answeredAt: 1 }).toArray();
+  if (active.length !== 2) throw new UserError("Merge needs two calls at the same time");
+  if (active.some((c) => c.direction !== "inbound" || !c.agentLegId || !c.peerLegId)) throw new UserError("Only two incoming calls can be merged");
+  if (active.some((c) => c.merge || c.transfer?.state === "ringing")) throw new UserError("These calls cannot be merged right now");
+  const keep = active.find((c) => c._id === callId) ?? active[0];
+  const drop = active.find((c) => c._id !== keep._id)!;
+  const now = new Date();
+  const marked = await calls().updateOne({ _id: keep._id, merge: null, endedAt: null }, { $set: { merge: { partnerCallId: drop._id, role: "keep", state: "merging", at: now } } });
+  if (!marked.modifiedCount) throw new UserError("These calls cannot be merged right now");
+  await calls().updateOne({ _id: drop._id }, { $set: { merge: { partnerCallId: keep._id, role: "dropped", state: "merging", at: now } } });
+  const fail = async (msg: string, hangUp: (string | null)[] = []) => {
+    await calls().updateMany({ _id: { $in: [keep._id, drop._id] } }, { $set: { "merge.state": "failed" } });
+    await Promise.all(hangUp.filter((x): x is string => !!x).map(hangup));
+    throw new UserError(msg);
+  };
+  let conferenceId: string | undefined;
+  try {
+    const conf = await telnyx("/conferences", "POST", { call_control_id: keep.agentLegId, name: `conf-${keep._id}`, beep_enabled: "never", command_id: `conf-${keep._id}` });
+    conferenceId = conf?.data?.id;
+  } catch (e: any) { console.warn("merge: create conference failed:", e.message); }
+  if (!conferenceId) {
+    // nothing changed for the callers yet
+    await calls().updateMany({ _id: { $in: [keep._id, drop._id] } }, { $set: { merge: null } });
+    throw new UserError("Could not merge the calls. Both calls are still connected.");
+  }
+  await calls().updateMany({ _id: { $in: [keep._id, drop._id] } }, { $set: { "merge.conferenceId": conferenceId } });
+  try { await joinConference(conferenceId, keep.peerLegId!); }
+  catch (e: any) { console.warn("merge: join failed:", e.message); return fail("The merge failed and the calls were ended.", [...agentLegsOf(keep), ...agentLegsOf(drop), keep.peerLegId, drop.peerLegId]); }
+  // the second agent leg is not needed any more: its caller is parked, then moved into the conference
+  await Promise.all(agentLegsOf(drop).map(hangup));
+  try { await joinConference(conferenceId, drop.peerLegId!); }
+  catch (e: any) { console.warn("merge: join (2nd caller) failed:", e.message); await fail("The second caller could not be added and was disconnected.", [drop.peerLegId]); }
+  await calls().updateMany({ _id: { $in: [keep._id, drop._id] } }, { $set: { "merge.state": "done" } });
+  return { ok: true, keptCallId: keep._id, droppedCallId: drop._id };
 }
