@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { ObjectId } from "mongodb";
-import { calls, messages, numbers, recordings, users, type CallDoc, type RingEntry } from "./db";
+import { calls, messages, numbers, recordings, transferContacts, users, type CallDoc, type RingEntry } from "./db";
 import { UserError } from "./errors";
 import { isOnline } from "./presence";
 import { busyMap, callWaitingOn, MAX_LINES, reservedAgentIds, teamStatus } from "./team";
@@ -616,18 +616,20 @@ async function completeTransfer(call: CallDoc, p: any) {
   const t = call.transfer;
   if (!t) return;
   if (call.endedAt || t.state !== "ringing") return hangup(p.call_control_id);
+  // to an outside number the call stays on the first agent's record (logs, recordings); to a colleague it moves to them
+  const toNumber = t.toNumber ?? null;
   const claimed = await calls().findOneAndUpdate(
     { _id: call._id, endedAt: null, "transfer.state": "ringing" },
-    { $set: { agentId: t.toAgentId, agentLegId: String(p.call_control_id), "transfer.state": "done" }, $push: { transfers: { from: t.fromAgentId, to: t.toAgentId, at: new Date() } } },
+    { $set: { ...(toNumber ? {} : { agentId: t.toAgentId }), agentLegId: String(p.call_control_id), "transfer.state": "done" }, $push: { transfers: { from: t.fromAgentId, to: toNumber ? null : t.toAgentId, ...(toNumber ? { toNumber, toName: t.toName ?? null } : {}), at: new Date() } } },
     { returnDocument: "after" },
   );
   if (!claimed) return hangup(p.call_control_id);
+  // the first agent leaves the call now (Telnyx normally ends their leg itself; hanging up again is harmless)
+  await Promise.all((t.fromLegs ?? []).map((id) => hangup(id)));
   const client_state = encodeState({ callId: call._id, leg: "peer" });
   // keep recording the conversation with the new agent (a no-op error if the first recording is still running)
   if (call.peerLegId) await callAction(call.peerLegId, "record_start", { format: "mp3", channels: "dual", client_state, command_id: `record-${call._id}-xfer` }).catch(() => {});
 }
-
-/** The colleague did not take the call (rejected, no answer, cancelled): the first agent keeps it */
 async function failTransfer(call: CallDoc, reason: string) {
   const row = await calls().findOneAndUpdate(
     { _id: call._id, "transfer.state": "ringing" },
@@ -647,7 +649,7 @@ async function sweepTransfers() {
 }
 
 const activeCallOf = (agentId: string, callId?: string) =>
-  calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, status: "answered", ...(callId ? { _id: callId } : {}) }, { sort: { startedAt: -1 } });
+  calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, status: "answered", $nor: [{ "transfer.state": "done", "transfer.toNumber": { $ne: null } }], ...(callId ? { _id: callId } : {}) }, { sort: { startedAt: -1 } });
 
 /** Colleagues the agent can hand the call to, and how the current transfer (if any) is going */
 export async function transferInfo(agentId: string) {
@@ -657,8 +659,9 @@ export async function transferInfo(agentId: string) {
   const recent = t && (t.state === "ringing" || (t.state === "failed" && t.failedAt && Date.now() - t.failedAt.getTime() < 30_000));
   return {
     onCall: !!(await activeCallOf(agentId)),
+    contacts: (await transferContacts().find({ active: true }).sort({ name: 1 }).toArray()).map((c) => ({ id: String(c._id), name: c.name, number: c.number })),
     colleagues: team.agents.filter((a) => a.id !== agentId).map((a) => ({ id: a.id, name: a.name, status: a.status })),
-    transfer: recent && t ? { state: t.state, to: names.get(String(t.toAgentId)) ?? "colleague", reason: t.reason ?? null } : null,
+    transfer: recent && t ? { state: t.state, to: t.toName ?? t.toNumber ?? names.get(String(t.toAgentId)) ?? "colleague", reason: t.reason ?? null } : null,
   };
 }
 
@@ -705,6 +708,40 @@ export async function transferCall(agentId: string, toAgentId: string, callId?: 
 }
 
 /** The first agent changed their mind while the colleague was still ringing */
+/** Blind transfer to a number the admin saved as a transfer contact. The caller stays with the agent until that phone answers, then the agent drops out. */
+export async function transferToContact(agentId: string, contactId: string, callId?: string) {
+  const contact = ObjectId.isValid(contactId) ? await transferContacts().findOne({ _id: new ObjectId(contactId), active: true }) : null;
+  if (!contact) throw new UserError("Choose a contact from the list");
+  const toNumber = contact.number;
+  const call = await activeCallOf(agentId, callId);
+  if (!call || !call.peerLegId) throw new UserError("You are not on a call");
+  if (call.transfer?.state === "ringing") throw new UserError("A transfer is already in progress");
+  if (call.merge) throw new UserError("A conference call cannot be transferred");
+  if (await numbers().findOne({ number: toNumber })) throw new UserError("That is one of your own numbers. Transfer to a colleague instead.");
+  const mine = call.ring?.find((e) => String(e.agentId) === agentId);
+  const fromLegs = [call.agentLegId, call.sipLegId, mine?.legId, mine?.sipLegId].filter((id): id is string => !!id);
+  const marked = await calls().findOneAndUpdate(
+    { _id: call._id, agentId: call.agentId, endedAt: null, "transfer.state": { $ne: "ringing" } },
+    { $set: { transfer: { fromAgentId: new ObjectId(agentId), toAgentId: null, toNumber, toName: contact.name, sipUsername: "", state: "ringing", startedAt: new Date(), legId: null, sipLegId: null, fromLegs } } },
+    { returnDocument: "after" },
+  );
+  if (!marked) throw new UserError("The call has just ended");
+  try {
+    await callAction(call.peerLegId, "transfer", {
+      to: toNumber,
+      from: call.direction === "inbound" ? call.toNumber : call.fromNumber,
+      timeout_secs: 30,
+      client_state: encodeState({ callId: call._id, leg: "peer" }),
+      target_leg_client_state: encodeState({ callId: call._id, leg: "transfer", a: "" }),
+      command_id: `xfer-${call._id}-${Date.now()}`,
+    });
+  } catch (e: any) {
+    await failTransfer(marked, "dial_failed");
+    throw new UserError("Could not start the transfer. Please try again.");
+  }
+  return { ok: true, to: contact.name };
+}
+
 export async function cancelTransfer(agentId: string) {
   const call = await calls().findOne({ agentId: new ObjectId(agentId), endedAt: null, "transfer.state": "ringing" });
   if (call) await failTransfer(call, "cancelled");
@@ -734,7 +771,7 @@ async function joinConference(conferenceId: string, legId: string) {
 
 export async function mergeCalls(agentId: string, callId?: string) {
   const me = new ObjectId(agentId);
-  const active = await calls().find({ agentId: me, endedAt: null, status: "answered" }).sort({ answeredAt: 1 }).toArray();
+  const active = await calls().find({ agentId: me, endedAt: null, status: "answered", $nor: [{ "transfer.state": "done", "transfer.toNumber": { $ne: null } }] }).sort({ answeredAt: 1 }).toArray();
   if (active.length !== 2) throw new UserError("Merge needs two calls at the same time");
   if (active.some((c) => c.direction !== "inbound" || !c.agentLegId || !c.peerLegId)) throw new UserError("Only two incoming calls can be merged");
   if (active.some((c) => c.merge || c.transfer?.state === "ringing")) throw new UserError("These calls cannot be merged right now");

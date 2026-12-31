@@ -38,6 +38,8 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   const [colleagues, setColleagues] = useState<Colleague[]>([]);
   const [xfer, setXfer] = useState<{ state: string; to: string } | null>(null);
   const [xferMsg, setXferMsg] = useState("");
+  type Contact = { id: string; name: string; number: string };
+  const [contacts, setContacts] = useState<Contact[]>([]);
   const [xferFrom, setXferFrom] = useState(""); // set on the colleague's screen: who sent them this call
   // call waiting: a second call while on one. "other" is the line on hold, "waiting" is a second call that is ringing.
   type Line = { peer: string; rowId: string | null; inbound: boolean; since: number | null };
@@ -74,7 +76,7 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
   async function openTransfer() {
     setXferMsg("");
     setXferOpen((v) => !v);
-    try { setColleagues((await api("/api/agent/calls/transfer")).colleagues); } catch (e: any) { setXferMsg(e.message); }
+    try { const r = await api("/api/agent/calls/transfer"); setColleagues(r.colleagues); setContacts(r.contacts ?? []); } catch (e: any) { setXferMsg(e.message); }
   }
   const rowIdOf = (x: any): string | null => x?.options?.customHeaders?.find((h: any) => h.name?.toLowerCase() === "x-call-id")?.value ?? null;
   const lineOf = (x: any): Line => {
@@ -89,6 +91,12 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
     setXferMsg("");
     try { await api("/api/agent/calls/transfer", "POST", { toAgentId: c.id, callId: rowIdOf(call.current) }); setXfer({ state: "ringing", to: c.name }); setXferOpen(false); }
     catch (e: any) { setXferMsg(e.message); }
+  }
+  /** Blind transfer to a saved contact (an outside number): the caller keeps talking to the agent until that phone answers */
+  async function startContactTransfer(c: Contact) {
+    setXferMsg("");
+    try { await api("/api/agent/calls/transfer", "POST", { contactId: c.id, callId: rowIdOf(call.current) }); setXfer({ state: "ringing", to: c.name }); setXferOpen(false); }
+    catch (err: any) { setXferMsg(err.message); }
   }
   const cancelTransfer = () => api("/api/agent/calls/transfer", "DELETE").catch(() => {});
   const heartbeat = (presence: string) => api("/api/agent/status", "POST", { presence }).catch(() => {});
@@ -588,6 +596,23 @@ export default function Softphone({ numbers }: { numbers: string[] }) {
                 ))}
                 {!colleagues.length && <li className="py-2 text-center text-sm text-faint">No colleagues yet</li>}
               </ul>
+              {contacts.length > 0 && (
+                <>
+                  <p className="mb-2 mt-3 border-t border-line pt-3 text-xs font-semibold uppercase tracking-widest text-muted">Saved numbers</p>
+                  <ul className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
+                    {contacts.map((c) => (
+                      <li key={c.id}>
+                        <button onClick={() => startContactTransfer(c)} className="flex w-full items-center gap-3 rounded-xl bg-surface px-3 py-2.5 text-left text-sm">
+                          <PhoneIcon className="h-4 w-4 text-muted" />
+                          <span className="min-w-0 flex-1 truncate font-medium">{c.name}</span>
+                          <span className="text-xs text-muted">{c.number}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-1.5 text-xs text-faint">The caller stays with you until that phone answers, then you leave the call.</p>
+                </>
+              )}
             </div>
           )}
           <div className="flex justify-center gap-5">

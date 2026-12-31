@@ -30,7 +30,7 @@ export const GET = agentRoute(async (user) => {
       const t = transfers ?? [];
       const sent = t.find((x) => String(x.from) === user.id);
       const got = t.find((x) => String(x.to) === user.id);
-      const note = sent ? `Transferred to ${names.get(String(sent.to)) ?? "a colleague"}` : got ? `Transferred from ${names.get(String(got.from)) ?? "a colleague"}` : null;
+      const note = sent ? `Transferred to ${sent.toNumber ? `${sent.toName ?? ""} ${sent.toNumber}`.trim() : names.get(String(sent.to)) ?? "a colleague"}` : got ? `Transferred from ${names.get(String(got.from)) ?? "a colleague"}` : null;
       const mine = String(agentId) === user.id || !!sent;
       return { ...c, note, canWrapUp: mine && !!answeredAt && !!endedAt, disposition: disposition ? { name: disposition.name, kind: disposition.kind, note: disposition.note } : null };
     }),

@@ -8,6 +8,8 @@ export async function busyMap() {
   // ignore calls whose hangup event was lost: an answered call counts for 3 h, one that is only dialing for 2 min
   const rows = await calls().find({
     agentId: { $ne: null }, endedAt: null,
+    // a call handed to an outside number is no longer the agent's call
+    $nor: [{ "transfer.state": "done", "transfer.toNumber": { $ne: null } }],
     $or: [{ status: "answered", startedAt: { $gt: recent(3 * 3600_000) } }, { status: { $in: ["dialing", "initiating"] }, startedAt: { $gt: recent(120_000) } }],
   }).project<{ agentId: ObjectId; direction: string; startedAt: Date; answeredAt: Date | null }>({ agentId: 1, direction: 1, startedAt: 1, answeredAt: 1 }).toArray();
   const map = new Map<string, { direction: string; since: Date; lines: number }>();
@@ -31,7 +33,7 @@ export async function reservedAgentIds() {
   const ringing = new Set(rows.flatMap((r) => r.ring.filter((e) => e.state === "ringing").map((e) => String(e.agentId))));
   // a colleague who is being offered a transferred call right now is not offered another one
   const xfers = await calls().find({ "transfer.state": "ringing", endedAt: null }).project<{ transfer: { toAgentId: ObjectId } }>({ "transfer.toAgentId": 1 }).toArray();
-  for (const x of xfers) ringing.add(String(x.transfer.toAgentId));
+  for (const x of xfers) if (x.transfer.toAgentId) ringing.add(String(x.transfer.toAgentId));
   return ringing;
 }
 

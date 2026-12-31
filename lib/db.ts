@@ -21,18 +21,19 @@ export type CallDoc = {
   status: string; hangupCause: string | null; startedAt: Date; answeredAt: Date | null; endedAt: Date | null; durationSeconds: number;
   /** call transfer: the agent on the call hands it to a colleague. The caller stays connected to the first agent until the colleague answers. */
   transfer?: TransferDoc | null;
-  transfers?: { from: ObjectId; to: ObjectId; at: Date }[];
+  transfers?: { from: ObjectId; to: ObjectId | null; toNumber?: string | null; toName?: string | null; at: Date }[];
   /** call waiting + merge: two incoming calls of one agent were put into one conference. "keep" owns the agent's browser leg. */
   merge?: { partnerCallId: string; role: "keep" | "dropped"; state: "merging" | "done" | "failed"; conferenceId?: string | null; at: Date } | null;
   /** how the call ended, chosen by the agent after the call (name and kind are copied so old calls keep their label when the list changes) */
   disposition?: CallDisposition | null;
   dispositionSkipped?: boolean;
 };
+export type TransferContactDoc = { _id: ObjectId; name: string; number: string; active: boolean; createdAt: Date };
 export type DispositionKind = "positive" | "neutral" | "negative";
 export type CallDisposition = { id: ObjectId | null; name: string; kind: DispositionKind | "custom"; note: string; custom: boolean; by: ObjectId; at: Date };
 export type DispositionDoc = { _id: ObjectId; name: string; kind: DispositionKind; active: boolean; system: boolean; order: number; createdAt: Date };
 export type TransferDoc = {
-  fromAgentId: ObjectId; toAgentId: ObjectId; sipUsername: string; state: "ringing" | "done" | "failed";
+  fromAgentId: ObjectId; toAgentId: ObjectId | null; toNumber?: string | null; toName?: string | null; sipUsername: string; state: "ringing" | "done" | "failed";
   startedAt: Date; legId: string | null; sipLegId: string | null;
   fromLegs: string[];            // the first agent's legs: when they end after a successful transfer, that is not the end of the call
   fromGone?: boolean;            // the first agent hung up while the colleague was still ringing
@@ -66,6 +67,7 @@ function database() {
 export const users = () => database().collection<UserDoc>("users");
 export const numbers = () => database().collection<NumberDoc>("numbers");
 export const calls = () => database().collection<CallDoc>("calls");
+export const transferContacts = () => database().collection<TransferContactDoc>("transferContacts");
 export const dispositions = () => database().collection<DispositionDoc>("dispositions");
 export const recordings = () => database().collection<RecordingDoc>("recordings");
 export const messages = () => database().collection<MessageDoc>("messages");

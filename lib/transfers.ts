@@ -8,7 +8,9 @@ export async function transferChains(callIds: string[], names: Map<string, strin
     .toArray();
   for (const c of rows) {
     const t = c.transfers ?? [];
-    out.set(c._id, [t[0].from, ...t.map((x) => x.to)].map((id) => names.get(String(id)) ?? "?").join(" → "));
+    const label = (x: { to: unknown; toNumber?: string | null; toName?: string | null }) =>
+      x.toNumber ? `${x.toName ?? ""} ${x.toNumber}`.trim() : names.get(String(x.to)) ?? "?";
+    out.set(c._id, [names.get(String(t[0].from)) ?? "?", ...t.map(label)].join(" → "));
   }
   return out;
 }

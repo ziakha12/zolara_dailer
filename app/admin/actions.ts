@@ -3,7 +3,8 @@ import { ObjectId } from "mongodb";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { hashPassword, offlineIfNoSessions, requireRole, revokeSessions } from "@/lib/auth";
-import { dispositions, logActivity, numbers, oid, recordings, sessions, users, type DispositionKind } from "@/lib/db";
+import { dispositions, logActivity, numbers, oid, recordings, sessions, transferContacts, users, type DispositionKind } from "@/lib/db";
+import { normalizeNumber } from "@/lib/phone";
 import { allDispositions } from "@/lib/dispositions";
 import { env, telnyx } from "@/lib/telnyx";
 import { saveRecordingAudio } from "@/lib/recordings";
@@ -256,4 +257,57 @@ export async function deleteDisposition(form: FormData) {
   await dispositions().deleteOne({ _id: d._id });
   await logActivity(admin.id, "disposition.delete", d.name);
   done(DISP, `Deleted "${d.name}"`);
+}
+
+
+// ---- transfer contacts (outside numbers agents may transfer calls to) ----
+const CONTACTS = "/admin/contacts";
+
+async function readContact(form: FormData, ignore?: ObjectId) {
+  const name = cleanName(form.get("name"));
+  const number = normalizeNumber(form.get("number"));
+  if (name.length < 2 || name.length > 40) fail(CONTACTS, "The name must be 2 to 40 characters");
+  if (!number) fail(CONTACTS, "Enter the number with country code, like +923001234567");
+  if (await numbers().findOne({ number: number! })) fail(CONTACTS, "That is one of your own numbers");
+  const clash = await transferContacts().findOne({ ...(ignore ? { _id: { $ne: ignore } } : {}), number: number! });
+  if (clash) fail(CONTACTS, `This number is already saved as "${clash.name}"`);
+  return { name, number: number! };
+}
+
+export async function addContact(form: FormData) {
+  const admin = await requireRole("admin");
+  const c = await readContact(form);
+  await transferContacts().insertOne({ _id: new ObjectId(), ...c, active: true, createdAt: new Date() });
+  await logActivity(admin.id, "contact.add", `${c.name} ${c.number}`);
+  done(CONTACTS, `Saved ${c.name}`);
+}
+
+export async function updateContact(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  if (!id) return fail(CONTACTS, "Contact not found");
+  const c = await readContact(form, id);
+  await transferContacts().updateOne({ _id: id }, { $set: c });
+  await logActivity(admin.id, "contact.update", `${c.name} ${c.number}`);
+  done(CONTACTS, "Saved");
+}
+
+export async function toggleContact(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  const c = id ? await transferContacts().findOne({ _id: id }) : null;
+  if (!c) return fail(CONTACTS, "Contact not found");
+  await transferContacts().updateOne({ _id: c._id }, { $set: { active: !c.active } });
+  await logActivity(admin.id, c.active ? "contact.hide" : "contact.show", c.name);
+  done(CONTACTS, c.active ? `${c.name} is hidden from agents` : `${c.name} is available again`);
+}
+
+export async function deleteContact(form: FormData) {
+  const admin = await requireRole("admin");
+  const id = oid(form.get("id"));
+  const c = id ? await transferContacts().findOne({ _id: id }) : null;
+  if (!c) return fail(CONTACTS, "Contact not found");
+  await transferContacts().deleteOne({ _id: c._id });
+  await logActivity(admin.id, "contact.delete", c.name);
+  done(CONTACTS, `Deleted ${c.name}`);
 }

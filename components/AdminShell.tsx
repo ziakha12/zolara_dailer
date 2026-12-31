@@ -3,18 +3,19 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { logout } from "@/app/actions";
+import Logo from '@/public/logo.png'
 import {
   ChatIcon, CloseIcon, DashboardIcon, HashIcon, ListIcon, LogoutIcon, MenuIcon, PulseIcon, ShieldIcon, UsersIcon, WaveIcon,
 } from "./Icons";
 import ThemeToggle from "./ThemeToggle";
-import { Logo } from "./ui";
+import Image from "next/image";
 
 const GROUPS: { title: string; items: [string, string, (p: { className?: string }) => React.ReactNode][] }[] = [
   { title: "Overview", items: [["/admin/stats", "Dashboard", DashboardIcon]] },
   { title: "Calls & messages", items: [
     ["/admin/recordings", "Recordings", WaveIcon], ["/admin/logs", "Call Logs", ListIcon], ["/admin/messages", "Messages", ChatIcon],
   ] },
-  { title: "Manage", items: [["/admin/agents", "Agents", UsersIcon], ["/admin/numbers", "Numbers", HashIcon], ["/admin/dispositions", "Call outcomes", ListIcon]] },
+  { title: "Manage", items: [["/admin/agents", "Agents", UsersIcon], ["/admin/numbers", "Numbers", HashIcon], ["/admin/dispositions", "Call outcomes", ListIcon], ["/admin/contacts", "Transfer contacts", UsersIcon]] },
   { title: "System", items: [["/admin/activity", "Activity", PulseIcon], ["/admin/check", "Telnyx Check", ShieldIcon]] },
 ];
 
@@ -30,9 +31,10 @@ export default function AdminShell({ name, children }: { name: string; children:
   const sidebar = (
     <div className="flex h-full flex-col gap-6 p-4">
       <div className="flex items-center gap-3 px-2 pt-1">
-        <Logo />
+        <div className="bg-white p-2 rounded-2xl">
+          <Image src={Logo} alt="logo" width={100} height={100}/>
+        </div>
         <div className="leading-tight">
-          <p className="font-bold tracking-tight">Dialer</p>
           <p className="text-xs text-muted">Admin console</p>
         </div>
         <button className="ml-auto rounded-lg p-1.5 text-muted hover:bg-surface-2 md:hidden" aria-label="Close menu" onClick={() => setOpen(false)}>
